@@ -3,9 +3,9 @@
 An automated OSINT web application and FastAPI worker wrapping [AlanBacker/audio-flyover-geolocation](https://github.com/AlanBacker/audio-flyover-geolocation) to geolocate audio/video recordings from background aircraft Doppler curves.
 
 ## 5-Stage Automated Pipeline
-1. **Media Ingestion (`src/ingest.py`)**: Extracts metadata (`ffprobe`) and normalizes audio to 8 kHz mono WAV (`ffmpeg`).
+1. **Media Ingestion (`src/ingest.py`, `src/timeutil.py`)**: Extracts metadata (`ffprobe`), reads the recording time from the file's own tags when present, and normalizes audio to 8 kHz mono WAV (`ffmpeg`).
 2. **Acoustic Gatekeeper (`src/ingest.py`)**: Computes whitened spectrograms, detects Doppler curves, traces ridges via Viterbi, and fails fast if no plausible aircraft curves exist.
-3. **ADS-B Track Cache (`src/adsb_cache.py`)**: SQLite-indexed `.npz` track cache over `adsb-ingest` (supports `readsb` JSON traces, ADS-B Exchange, OpenSky, and CSVs).
+3. **ADS-B Fetch + Track Cache (`src/adsb_fetch.py`, `src/adsb_cache.py`)**: Downloads the day's traces from the adsb.lol open archive automatically (or reads a local readsb folder / OpenSky or generic CSV), then builds a SQLite-indexed `.npz` track cache over `adsb-ingest`.
 4. **Elevation Model (`src/dem_cache.py`)**: Copernicus 30m DEM tile caching with automatic constant-elevation fallback.
 5. **Async Worker & MapLibre GL UI (`src/worker.py`, `src/main.py`, `src/static/index.html`)**: Background job execution, emission-time scoring, and an interactive MapLibre GL dashboard with heatmap, matched flight tracks, and spectrogram verification.
 
@@ -17,6 +17,25 @@ pip install -r requirements.txt
 uvicorn src.main:app --reload
 ```
 Open `http://127.0.0.1:8000` and click **Run Blind Test** (or upload your own recording + ADS-B traces).
+
+## Recording time
+
+- If the file still has its timestamp (iPhone `com.apple.quicktime.creationdate`, MP4/MOV `creation_time`), the search window and recording clock are set automatically. Phones disagree on whether `creation_time` marks the start or the end of a clip, so the clock tolerance covers both.
+- Times you type without an offset are read in the timezone you pick (the UI defaults to your computer's zone). They are never silently treated as UTC.
+- Files re-shared through WhatsApp, Telegram or social media usually lose their timestamp; enter the window by hand for those.
+
+## ADS-B data
+
+- **adsb.lol (default)**: one archive per UTC day, about 3 GB, published a few hours after the day ends. The first job for a day streams the archive once and keeps only aircraft inside the chosen area (`data/adsb_raw/`); later jobs for the same day and area reuse it. Data licence: ODbL 1.0. Set `GITHUB_TOKEN` if you hit GitHub API rate limits.
+- **Local**: a readsb `traces/` folder, an OpenSky `state_vectors_data4` CSV export, or a generic CSV (`hex,t,lat,lon,alt_m,gs_ms,track_deg`). Format is detected automatically.
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OSINT_DATA_DIR` | `./data` | Jobs and caches. Point this outside iCloud-synced folders such as the Desktop. |
+| `OSINT_SUBPROCESS_TIMEOUT_S` | `3600` | Upper bound for each ffmpeg/search/score step. |
+| `GITHUB_TOKEN` | unset | Raises the GitHub API limit for adsb.lol release lookups. |
 
 ## Tests
 ```bash

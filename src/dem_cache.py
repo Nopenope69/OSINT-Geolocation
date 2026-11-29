@@ -18,11 +18,12 @@ def prepare_elevation(
         has_rasterio = False
 
     if not has_rasterio or not allow_download:
+        why = "rasterio not installed (pip install rasterio)" if not has_rasterio else "terrain download disabled"
         return {
             "mode": "constant_fallback",
             "dem_paths": [],
             "ground_elev_m": float(default_elev_m),
-            "note": "rasterio not installed or DEM download disabled; using constant ground elevation.",
+            "note": f"{why}; using constant ground elevation {default_elev_m:.0f} m.",
         }
 
     try:

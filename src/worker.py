@@ -11,18 +11,27 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import adsb_cache, config, country_finder, dem_cache, ingest
+from . import adsb_cache, adsb_fetch, config, country_finder, dem_cache, ingest, timeutil
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=2)
 _LOCK = threading.Lock()
 _JOBS: Dict[str, Dict[str, Any]] = {}
 
+Bbox = Tuple[float, float, float, float]
+
+
+class PipelineError(RuntimeError):
+    """An expected failure with a message meant for the user."""
+
 
 def _save_job(job: Dict[str, Any]) -> None:
     workdir = job["workdir"]
     os.makedirs(workdir, exist_ok=True)
-    with open(os.path.join(workdir, "job.json"), "w", encoding="utf-8") as fh:
+    path = os.path.join(workdir, "job.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(job, fh, indent=2, default=str)
+    os.replace(tmp, path)  # atomic: readers never see a half-written file
 
 
 def _update_job(job_id: str, **kwargs: Any) -> Dict[str, Any]:
@@ -41,20 +50,44 @@ def _append_log(job_id: str, msg: str) -> None:
         _save_job(job)
 
 
+def _recover_jobs() -> None:
+    """Reload past jobs after a restart; anything that was mid-run is marked failed instead of hanging."""
+    if not os.path.isdir(config.JOBS_DIR):
+        return
+    for name in os.listdir(config.JOBS_DIR):
+        path = os.path.join(config.JOBS_DIR, name, "job.json")
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as fh:
+                job = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if job.get("status") in ("queued", "running"):
+            job.update(status="failed", stage="interrupted", progress_pct=100,
+                       error="Server restarted while this job was running; submit it again.")
+            try:
+                _save_job(job)
+            except OSError:
+                pass
+        _JOBS[job["job_id"]] = job
+
+
+_recover_jobs()
+
+
 def get_job(job_id: str) -> Optional[Dict[str, Any]]:
     with _LOCK:
         if job_id in _JOBS:
             return dict(_JOBS[job_id])
-    path = os.path.join(config.JOBS_DIR, job_id, "job.json")
-    if os.path.exists(path):
-        with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
     return None
 
 
 def list_jobs() -> List[Dict[str, Any]]:
     with _LOCK:
-        return [dict(j) for j in sorted(_JOBS.values(), key=lambda x: -x["created_at"])]
+        jobs = sorted(_JOBS.values(), key=lambda x: -x["created_at"])
+        # The list view does not need full results (heatmaps can be large)
+        return [{k: v for k, v in j.items() if k not in ("result", "logs", "gatekeeper")} for j in jobs]
 
 
 def create_job_record(mode: str, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -71,6 +104,7 @@ def create_job_record(mode: str, params: Dict[str, Any]) -> Dict[str, Any]:
         "params": params,
         "logs": [],
         "metadata": None,
+        "time_info": None,
         "gatekeeper": None,
         "adsb": None,
         "dem": None,
@@ -88,52 +122,177 @@ def create_job_record(mode: str, params: Dict[str, Any]) -> Dict[str, Any]:
 def _load_heatmap_points(csv_path: str) -> List[Dict[str, float]]:
     if not os.path.exists(csv_path):
         return []
-    pts = []
     with open(csv_path, encoding="utf-8") as fh:
-        reader = csv.DictReader(fh)
-        for row in reader:
-            pts.append({
-                "lat": float(row["lat"]),
-                "lon": float(row["lon"]),
-                "score": float(row["score"]),
-            })
-    return pts
+        return [{"lat": float(r["lat"]), "lon": float(r["lon"]), "score": float(r["score"])}
+                for r in csv.DictReader(fh)]
 
 
 def _load_plateau_points(csv_path: str) -> List[List[float]]:
     if not os.path.exists(csv_path):
         return []
-    pts = []
     with open(csv_path, encoding="utf-8") as fh:
-        reader = csv.DictReader(fh)
-        for row in reader:
-            pts.append([float(row["lon"]), float(row["lat"])])
-    return pts
+        return [[float(r["lon"]), float(r["lat"])] for r in csv.DictReader(fh)]
+
+
+def _run(cmd: List[str], what: str) -> None:
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=config.SUBPROCESS_TIMEOUT_S)
+    except subprocess.TimeoutExpired as exc:
+        raise PipelineError(f"{what} timed out after {config.SUBPROCESS_TIMEOUT_S} s") from exc
+    if res.returncode != 0:
+        raise PipelineError(f"{what} failed: {res.stderr.strip()[-2000:] or res.stdout.strip()[-2000:]}")
+
+
+def _resolve_times(
+    job_id: str,
+    meta: ingest.MediaMetadata,
+    start_iso: Optional[str],
+    end_iso: Optional[str],
+    rec_start: Optional[str],
+    rec_start_tol: Optional[float],
+    tz_name: str,
+    use_metadata_time: bool,
+) -> Dict[str, Any]:
+    """Decide the ADS-B search window and recording clock from user input and file metadata."""
+    inferred = timeutil.infer_recording_time(meta.raw_tags, meta.stream_tags, meta.duration_s)
+    info: Dict[str, Any] = {"metadata": inferred, "timezone": tz_name}
+
+    if inferred.get("found"):
+        _append_log(job_id, f"File timestamp ({inferred['source']} = {inferred['raw_value']}) -> recording start "
+                            f"~{inferred['rec_start_iso']} ±{inferred['rec_start_tol_s']:.0f} s")
+    for w in inferred.get("warnings", []):
+        _append_log(job_id, f"Metadata note: {w}")
+    if inferred.get("location"):
+        _append_log(job_id, f"File carries a GPS tag ({inferred['location']}); compare it with the result.")
+
+    if start_iso and end_iso:
+        t0 = timeutil.parse_user_time(start_iso, tz_name)
+        t1 = timeutil.parse_user_time(end_iso, tz_name)
+        info["window_source"] = "user"
+    elif use_metadata_time and inferred.get("found"):
+        t0 = timeutil.parse_user_time(inferred["window_start_iso"])
+        t1 = timeutil.parse_user_time(inferred["window_end_iso"])
+        info["window_source"] = "metadata"
+    else:
+        raise PipelineError("No recording time: the file has no usable timestamp, so enter a search window "
+                            "(start and end) in your local time.")
+
+    clock_start, clock_tol = None, None
+    if rec_start:
+        clock_start = timeutil.parse_user_time(rec_start, tz_name)
+        clock_tol = rec_start_tol
+        info["clock_source"] = "user"
+    elif use_metadata_time and inferred.get("found"):
+        cand = timeutil.parse_user_time(inferred["rec_start_iso"])
+        if t0 <= cand <= t1:
+            clock_start, clock_tol = cand, inferred["rec_start_tol_s"]
+            info["clock_source"] = "metadata"
+        else:
+            _append_log(job_id, "File timestamp lies outside your search window; not using it as the clock.")
+
+    info.update({
+        "window_start_iso": timeutil.to_iso_z(t0),
+        "window_end_iso": timeutil.to_iso_z(t1),
+        "rec_start_iso": timeutil.to_iso_z(clock_start) if clock_start else None,
+        "rec_start_tol_s": clock_tol,
+    })
+    return info
+
+
+def _search_and_score(
+    workdir: str,
+    out_subdir: str,
+    tracks_path: str,
+    gk: Dict[str, Any],
+    search_bbox: Bbox,
+    duration_s: float,
+    dem_info: Dict[str, Any],
+    temp_c: Optional[float],
+    rec_start: Optional[str],
+    rec_start_tol: Optional[float],
+) -> Dict[str, Any]:
+    out_dir = os.path.join(workdir, out_subdir) if out_subdir else workdir
+    os.makedirs(out_dir, exist_ok=True)
+    cands_path = os.path.join(out_dir, "cands.npy")
+    result_path = os.path.join(out_dir, "result.json")
+    bbox_str = ",".join(f"{v:.6f}" for v in search_bbox)
+
+    elev_args = (
+        ["--dem", *dem_info["dem_paths"]]
+        if dem_info["mode"] == "copernicus_30m"
+        else ["--ground-elev", str(dem_info["ground_elev_m"])]
+    )
+    temp_args = ["--temp-c", str(temp_c)] if temp_c is not None else []
+    clock_args: List[str] = []
+    if rec_start:
+        clock_args.extend(["--rec-start", rec_start])
+        if rec_start_tol is not None:
+            clock_args.extend(["--rec-start-tol", str(rec_start_tol)])
+
+    _run([
+        sys.executable, config.AFG_CLI_PATH, "search",
+        "--tracks", tracks_path,
+        "--events", *gk["event_paths"],
+        "--bbox", bbox_str,
+        "--rec-duration", str(duration_s),
+        *elev_args, *temp_args, *clock_args,
+        "--out", cands_path,
+    ], "search")
+    _run([
+        sys.executable, config.AFG_CLI_PATH, "score",
+        "--tracks", tracks_path,
+        "--spec", gk["spec_path"],
+        "--events", *gk["event_paths"],
+        "--cands", cands_path,
+        "--heat-radius", "800",
+        "--heat-step", "40",
+        *elev_args, *temp_args, *clock_args,
+        "--out", result_path,
+    ], "score")
+
+    with open(result_path, encoding="utf-8") as fh:
+        result = json.load(fh)
+    prefix = f"{out_subdir}/" if out_subdir else ""
+    result["heatmap_points"] = _load_heatmap_points(os.path.join(out_dir, "result.heatmap.csv"))
+    result["plateau_points"] = _load_plateau_points(os.path.join(out_dir, "result.plateau.csv"))
+    result["heatmap_png"] = (prefix + "result.heatmap.png"
+                             if os.path.exists(os.path.join(out_dir, "result.heatmap.png")) else None)
+    result["search_bbox"] = list(search_bbox)
+    return result
+
+
+def _result_rank(result: Dict[str, Any]) -> Tuple[int, float]:
+    best = result.get("best") or {}
+    consistent = (best.get("trace_check") or {}).get("consistent") is not False
+    return (1 if consistent else 0, float(best.get("total") or 0.0))
 
 
 def _run_pipeline(
     job_id: str,
     media_path: str,
-    adsb_src: str,
-    start_iso: str,
-    end_iso: str,
-    bbox: Optional[Tuple[float, float, float, float]] = None,
+    adsb_provider: str = "local",
+    adsb_src: Optional[str] = None,
+    start_iso: Optional[str] = None,
+    end_iso: Optional[str] = None,
+    bbox: Optional[Bbox] = None,
     country: Optional[str] = None,
     rec_start: Optional[str] = None,
     rec_start_tol: Optional[float] = None,
     temp_c: Optional[float] = None,
     ground_elev_m: float = 250.0,
     allow_dem_download: bool = False,
+    tz_name: str = "UTC",
+    use_metadata_time: bool = True,
     truth_observer: Optional[Dict[str, Any]] = None,
 ) -> None:
     workdir = _JOBS[job_id]["workdir"]
     try:
         # Stage 1: Ingestion
-        _update_job(job_id, status="running", stage="ingesting", progress_pct=15)
+        _update_job(job_id, status="running", stage="ingesting", progress_pct=10)
         _append_log(job_id, f"Probing media with ffprobe: {os.path.basename(media_path)}")
         meta = ingest.probe_media(media_path)
         if not meta.has_audio:
-            raise RuntimeError("Uploaded media has no audio stream.")
+            raise PipelineError("Uploaded media has no audio stream.")
         wav_path = os.path.join(workdir, "normalized.wav")
         ingest.normalize_to_wav(media_path, wav_path, fs=8000)
         _update_job(job_id, metadata={
@@ -144,11 +303,18 @@ def _run_pipeline(
         })
         _append_log(job_id, f"Audio normalized ({meta.duration_s:.1f}s @ 8000 Hz mono).")
 
+        time_info = _resolve_times(job_id, meta, start_iso, end_iso, rec_start, rec_start_tol, tz_name,
+                                   use_metadata_time)
+        _update_job(job_id, time_info=time_info)
+        win0, win1 = time_info["window_start_iso"], time_info["window_end_iso"]
+        clock_iso, clock_tol = time_info["rec_start_iso"], time_info["rec_start_tol_s"]
+        _append_log(job_id, f"ADS-B window {win0} .. {win1} ({time_info['window_source']})"
+                            + (f"; recording clock {clock_iso} ±{clock_tol or 60:.0f} s" if clock_iso else ""))
+
         # Stage 2: Gatekeeper
-        _update_job(job_id, stage="gatekeeper", progress_pct=35)
+        _update_job(job_id, stage="gatekeeper", progress_pct=25)
         _append_log(job_id, "Running whitened spectrogram + Viterbi Doppler gatekeeper...")
         gk = ingest.run_gatekeeper(wav_path, os.path.join(workdir, "gk"), temp_c=temp_c)
-        # Convert absolute paths to artifact filenames relative to job workdir
         gk_public = {
             "passed": gk["passed"],
             "reason": gk["reason"],
@@ -170,105 +336,97 @@ def _run_pipeline(
             return
         _append_log(job_id, gk["reason"])
 
-        # Stage 3: ADS-B Cache / Ingest
-        _update_job(job_id, stage="adsb_fetch", progress_pct=55)
-        ingest_bbox = bbox if bbox is not None else country_finder.get_country_bbox(country or "india")
-        _append_log(job_id, f"Checking ADS-B track cache for {start_iso}..{end_iso}...")
-        adsb_info = adsb_cache.get_or_ingest_tracks(adsb_src, start_iso, end_iso, ingest_bbox)
-        _update_job(job_id, adsb=adsb_info)
-        _append_log(job_id, f"Tracks ready (cache_hit={adsb_info['cache_hit']}).")
+        n_events = len(gk["event_paths"])
+        if bbox is None and n_events < 2:
+            raise PipelineError(
+                "Only one usable flyover was found. A country-wide search needs two (their time gap locks the "
+                "area). Pick 'Custom BBox' with a rough area, and give the recording start time if you know it."
+            )
+        if n_events < 2 and not clock_iso:
+            raise PipelineError("Only one usable flyover was found. Single-flyover mode needs the recording "
+                                "start time: enter it, or upload a file that still has its timestamp.")
 
-        # Country-wide ΔT hotspot discovery when no explicit 50 km bbox was given
-        search_bbox = bbox
-        if search_bbox is None:
-            _append_log(job_id, f"Scanning country '{country}' for ΔT flyover intersections...")
+        # Stage 3: ADS-B fetch + cache
+        _update_job(job_id, stage="adsb_fetch", progress_pct=40)
+        ingest_bbox = bbox if bbox is not None else country_finder.get_country_bbox(country or "india")
+        if adsb_provider == "adsblol":
+            _append_log(job_id, "Fetching ADS-B traces from the adsb.lol open archive...")
+            srcs = adsb_fetch.fetch_window(
+                timeutil.parse_user_time(win0), timeutil.parse_user_time(win1), ingest_bbox,
+                progress=lambda m: _append_log(job_id, m),
+            )
+        else:
+            if not adsb_src:
+                raise PipelineError("No ADS-B source given.")
+            srcs = [adsb_src]
+        _append_log(job_id, "Building track cache...")
+        adsb_info = adsb_cache.get_or_ingest_tracks(srcs, win0, win1, ingest_bbox)
+        adsb_info["provider"] = adsb_provider
+        _update_job(job_id, adsb=adsb_info, progress_pct=55)
+        _append_log(job_id, f"Tracks ready (cache_hit={adsb_info['cache_hit']}, format={adsb_info['format']}).")
+
+        # Candidate areas: the user's bbox, or up to 3 country-wide ΔT hotspots
+        if bbox is not None:
+            areas = [("", bbox)]
+        else:
+            _append_log(job_id, f"Scanning '{country}' for ΔT flyover intersections...")
             loaded_events = []
             for ep in gk["event_paths"]:
                 with open(ep, encoding="utf-8") as efh:
                     loaded_events.append(json.load(efh))
             hotspots = country_finder.find_candidate_hotspots(adsb_info["tracks_path"], loaded_events, max_hotspots=3)
             if not hotspots:
-                raise RuntimeError(
-                    f"No matching 2-flyover ΔT intersections found across '{country}' in {start_iso}..{end_iso}."
+                raise PipelineError(
+                    f"No matching 2-flyover ΔT intersections found across '{country}' in {win0}..{win1}. "
+                    "The aircraft may be missing from ADS-B coverage, or the time window is off."
                 )
-            search_bbox = hotspots[0]["bbox"]
-            _append_log(
-                job_id,
-                f"Found {len(hotspots)} country-wide hotspot(s); top hotspot at "
-                f"{hotspots[0]['center_lat']:.3f}, {hotspots[0]['center_lon']:.3f} (ΔT err {hotspots[0]['dt_err_s']:.1f}s).",
-            )
+            _append_log(job_id, f"Found {len(hotspots)} hotspot(s): " + "; ".join(
+                f"{h['center_lat']:.3f},{h['center_lon']:.3f} (ΔT err {h['dt_err_s']:.1f}s)" for h in hotspots))
+            areas = [(f"hs{i + 1}", h["bbox"]) for i, h in enumerate(hotspots)]
 
-        # Stage 4: DEM Prep
-        _update_job(job_id, stage="dem_prep", progress_pct=70)
-        dem_info = dem_cache.prepare_elevation(search_bbox, default_elev_m=ground_elev_m, allow_download=allow_dem_download)
-        _update_job(job_id, dem=dem_info)
-        _append_log(job_id, f"Elevation model: {dem_info['mode']} ({dem_info['note']})")
+        # Stages 4-5 per area: elevation, search, emission-time scoring
+        results: List[Dict[str, Any]] = []
+        failures: List[str] = []
+        for i, (sub, area) in enumerate(areas):
+            label = sub or "search area"
+            pct = 60 + int(35 * i / len(areas))
+            _update_job(job_id, stage="geolocating", progress_pct=pct)
+            dem_info = dem_cache.prepare_elevation(area, default_elev_m=ground_elev_m,
+                                                   allow_download=allow_dem_download)
+            _append_log(job_id, f"[{label}] elevation: {dem_info['mode']} ({dem_info['note']})")
+            _append_log(job_id, f"[{label}] running 200 m search funnel and emission-time scoring...")
+            try:
+                res = _search_and_score(workdir, sub, adsb_info["tracks_path"], gk, area, meta.duration_s,
+                                        dem_info, temp_c, clock_iso, clock_tol)
+            except PipelineError as exc:
+                failures.append(f"{label}: {exc}")
+                _append_log(job_id, f"[{label}] no result: {exc}")
+                continue
+            res["dem"] = dem_info
+            res["area_label"] = label
+            b = res["best"]
+            _append_log(job_id, f"[{label}] best {b['lat']:.5f},{b['lon']:.5f} score {b.get('total', 0):.3f} "
+                                f"| {res.get('verdict')}")
+            results.append(res)
 
-        # Stage 5: Search & Emission-Time Scoring
-        _update_job(job_id, stage="geolocating", progress_pct=85)
-        _append_log(job_id, "Running 200m search funnel and emission-time scoring...")
-        event_paths = gk["event_paths"]
-        cands_path = os.path.join(workdir, "cands.npy")
-        result_path = os.path.join(workdir, "result.json")
-        bbox_str = ",".join(f"{v:.6f}" for v in search_bbox)
+        if not results:
+            raise PipelineError("Search found no consistent location. " + " | ".join(failures))
 
-        elev_args = (
-            ["--dem", *dem_info["dem_paths"]]
-            if dem_info["mode"] == "copernicus_30m"
-            else ["--ground-elev", str(dem_info["ground_elev_m"])]
-        )
-        temp_args = ["--temp-c", str(temp_c)] if temp_c is not None else []
-        clock_args = []
-        if rec_start:
-            clock_args.extend(["--rec-start", rec_start])
-            if rec_start_tol is not None:
-                clock_args.extend(["--rec-start-tol", str(rec_start_tol)])
-
-        search_cmd = [
-            sys.executable, config.AFG_CLI_PATH, "search",
-            "--tracks", adsb_info["tracks_path"],
-            "--events", *event_paths,
-            "--bbox", bbox_str,
-            "--rec-duration", str(meta.duration_s),
-            *elev_args,
-            *temp_args,
-            *clock_args,
-            "--out", cands_path,
+        results.sort(key=_result_rank, reverse=True)
+        result = results[0]
+        result["alternatives"] = [
+            {"area": r["area_label"], "lat": r["best"]["lat"], "lon": r["best"]["lon"],
+             "score": r["best"].get("total"), "verdict": r.get("verdict")}
+            for r in results[1:]
         ]
-        sres = subprocess.run(search_cmd, capture_output=True, text=True, check=False)
-        if sres.returncode != 0 or not os.path.exists(cands_path):
-            raise RuntimeError(f"search failed: {sres.stderr.strip() or sres.stdout.strip()}")
-
-        score_cmd = [
-            sys.executable, config.AFG_CLI_PATH, "score",
-            "--tracks", adsb_info["tracks_path"],
-            "--spec", gk["spec_path"],
-            "--events", *event_paths,
-            "--cands", cands_path,
-            "--heat-radius", "800",
-            "--heat-step", "40",
-            *elev_args,
-            *temp_args,
-            *clock_args,
-            "--out", result_path,
-        ]
-        scres = subprocess.run(score_cmd, capture_output=True, text=True, check=False)
-        if scres.returncode != 0 or not os.path.exists(result_path):
-            raise RuntimeError(f"score failed: {scres.stderr.strip() or scres.stdout.strip()}")
-
-        with open(result_path, encoding="utf-8") as fh:
-            result = json.load(fh)
+        _update_job(job_id, dem=result["dem"])
 
         best = result["best"]
         matched_flights = [f for f in (best.get("flight1"), best.get("flight2")) if f]
         tracks_geojson = adsb_cache.extract_flight_tracks_geojson(adsb_info["tracks_path"], matched_flights)
         with open(os.path.join(workdir, "tracks.geojson"), "w", encoding="utf-8") as fh:
             json.dump(tracks_geojson, fh)
-
         result["tracks_geojson"] = tracks_geojson
-        result["heatmap_points"] = _load_heatmap_points(os.path.join(workdir, "result.heatmap.csv"))
-        result["plateau_points"] = _load_plateau_points(os.path.join(workdir, "result.plateau.csv"))
-        result["heatmap_png"] = "result.heatmap.png" if os.path.exists(os.path.join(workdir, "result.heatmap.png")) else None
 
         if truth_observer:
             err_m = 6371000.0 * math.hypot(
@@ -278,15 +436,14 @@ def _run_pipeline(
             result["truth_observer"] = truth_observer
             result["truth_error_m"] = round(err_m, 1)
 
-        _append_log(
-            job_id,
-            f"Completed: {best['lat']:.5f}, {best['lon']:.5f} | verdict: {result.get('verdict')}",
-        )
+        _append_log(job_id, f"Completed: {best['lat']:.5f}, {best['lon']:.5f} | verdict: {result.get('verdict')}")
         _update_job(job_id, status="completed", stage="completed", progress_pct=100, result=result)
 
-    except Exception as exc:
-        _append_log(job_id, f"Error: {exc}")
-        _update_job(job_id, status="failed", stage="error", progress_pct=100, error=str(exc))
+    except Exception as exc:  # noqa: BLE001 - every failure must end the job visibly
+        known = (PipelineError, ValueError, adsb_fetch.FetchError)
+        msg = str(exc) if isinstance(exc, known) else f"{type(exc).__name__}: {exc}"
+        _append_log(job_id, f"Error: {msg}")
+        _update_job(job_id, status="failed", stage="error", progress_pct=100, error=msg)
 
 
 def submit_demo_job(seed: int = 23) -> Dict[str, Any]:
@@ -294,75 +451,84 @@ def submit_demo_job(seed: int = 23) -> Dict[str, Any]:
     job_id = job["job_id"]
     workdir = job["workdir"]
 
-    def _run():
+    def _run_demo():
         try:
             _update_job(job_id, status="running", stage="simulating", progress_pct=5)
             _append_log(job_id, f"Generating synthetic blind test (seed={seed})...")
             sim_dir = os.path.join(workdir, "sim")
-            cmd = [sys.executable, config.AFG_CLI_PATH, "simulate", "--out", sim_dir, "--seed", str(seed)]
-            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            if res.returncode != 0:
-                raise RuntimeError(f"simulate failed: {res.stderr.strip()}")
+            _run([sys.executable, config.AFG_CLI_PATH, "simulate", "--out", sim_dir, "--seed", str(seed)], "simulate")
             with open(os.path.join(sim_dir, "truth.json"), encoding="utf-8") as fh:
                 truth = json.load(fh)
 
             _run_pipeline(
                 job_id=job_id,
                 media_path=os.path.join(sim_dir, "recording.wav"),
+                adsb_provider="local",
                 adsb_src=os.path.join(sim_dir, "traces"),
                 start_iso=truth["day_window"][0],
                 end_iso=truth["day_window"][1],
                 bbox=tuple(truth["bbox"]),
                 ground_elev_m=250.0,
+                use_metadata_time=False,
                 truth_observer=truth.get("observer"),
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             _append_log(job_id, f"Simulation error: {exc}")
             _update_job(job_id, status="failed", stage="error", progress_pct=100, error=str(exc))
 
-    _EXECUTOR.submit(_run)
+    _EXECUTOR.submit(_run_demo)
     return job
 
 
 def submit_upload_job(
     media_path: str,
-    adsb_src: str,
-    start_iso: str,
-    end_iso: str,
-    bbox: Optional[Tuple[float, float, float, float]] = None,
+    adsb_provider: str = "local",
+    adsb_src: Optional[str] = None,
+    start_iso: Optional[str] = None,
+    end_iso: Optional[str] = None,
+    bbox: Optional[Bbox] = None,
     country: Optional[str] = None,
     rec_start: Optional[str] = None,
     rec_start_tol: Optional[float] = None,
     temp_c: Optional[float] = None,
     ground_elev_m: float = 250.0,
     allow_dem_download: bool = False,
+    tz_name: str = "UTC",
+    use_metadata_time: bool = True,
 ) -> Dict[str, Any]:
     params = {
         "media_path": os.path.basename(media_path),
+        "adsb_provider": adsb_provider,
         "adsb_src": adsb_src,
         "start_iso": start_iso,
         "end_iso": end_iso,
+        "timezone": tz_name,
         "bbox": list(bbox) if bbox else None,
         "country": country,
         "rec_start": rec_start,
         "rec_start_tol": rec_start_tol,
+        "use_metadata_time": use_metadata_time,
         "temp_c": temp_c,
         "ground_elev_m": ground_elev_m,
+        "allow_dem_download": allow_dem_download,
     }
     job = create_job_record("upload", params)
     _EXECUTOR.submit(
         _run_pipeline,
-        job["job_id"],
-        media_path,
-        adsb_src,
-        start_iso,
-        end_iso,
-        bbox,
-        country,
-        rec_start,
-        rec_start_tol,
-        temp_c,
-        ground_elev_m,
-        allow_dem_download,
+        job_id=job["job_id"],
+        media_path=media_path,
+        adsb_provider=adsb_provider,
+        adsb_src=adsb_src,
+        start_iso=start_iso,
+        end_iso=end_iso,
+        bbox=bbox,
+        country=country,
+        rec_start=rec_start,
+        rec_start_tol=rec_start_tol,
+        temp_c=temp_c,
+        ground_elev_m=ground_elev_m,
+        allow_dem_download=allow_dem_download,
+        tz_name=tz_name,
+        use_metadata_time=use_metadata_time,
     )
     return job

@@ -6,5 +6,5 @@ uvicorn>=0.30
 python-multipart>=0.0.9
 httpx>=0.27
 pytest>=8.0
-# Optional for Copernicus 30m DEM GeoTIFFs:
-# rasterio>=1.3
+# Copernicus 30m terrain (strongly recommended: constant elevation costs accuracy)
+rasterio>=1.3

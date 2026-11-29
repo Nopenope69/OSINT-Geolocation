@@ -87,8 +87,9 @@ def find_candidate_hotspots(
                 e1_cells.setdefault(key, []).append((fid, float(ti), float(la), float(lo)))
 
     # Match Event-2 flights against Event-1 cells shifted by ΔT
-    hits: List[Dict] = []
-    seen_cells = set()
+    # Best (lowest ΔT error) hit per ~0.1° cell. Keeping the first one seen would let a poor early
+    # match shadow a much better one in the same cell.
+    best_by_cell: Dict[Tuple[float, float], Dict] = {}
 
     for fid2 in fids_e2:
         m2 = fl.fid == fid2
@@ -116,9 +117,9 @@ def find_candidate_hotspots(
                             mid_lat = 0.5 * (la1 + la2)
                             mid_lon = 0.5 * (lo1 + lo2)
                             hkey = (round(mid_lat, 1), round(mid_lon, 1))
-                            if hkey not in seen_cells:
-                                seen_cells.add(hkey)
-                                hits.append({
+                            prev = best_by_cell.get(hkey)
+                            if prev is None or err_dt < prev["dt_err_s"]:
+                                best_by_cell[hkey] = {
                                     "center_lat": mid_lat,
                                     "center_lon": mid_lon,
                                     "bbox": (
@@ -130,8 +131,9 @@ def find_candidate_hotspots(
                                     "dt_err_s": float(err_dt),
                                     "fid1": fid1,
                                     "fid2": fid2,
-                                })
+                                }
 
+    hits = list(best_by_cell.values())
     hits.sort(key=lambda h: h["dt_err_s"])
     # Deduplicate overlapping hotspots (>0.4 deg apart)
     clustered: List[Dict] = []

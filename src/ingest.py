@@ -20,6 +20,7 @@ class MediaMetadata:
     channels: Optional[int] = None
     has_audio: bool = True
     raw_tags: Dict[str, Any] = field(default_factory=dict)
+    stream_tags: List[Dict[str, Any]] = field(default_factory=list)
 
 
 def probe_media(media_path: str) -> MediaMetadata:
@@ -32,7 +33,7 @@ def probe_media(media_path: str) -> MediaMetadata:
         "-show_streams",
         media_path,
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=120)
     if res.returncode != 0:
         raise RuntimeError(f"ffprobe failed: {res.stderr.strip()}")
 
@@ -42,8 +43,9 @@ def probe_media(media_path: str) -> MediaMetadata:
     audio_streams = [s for s in data.get("streams", []) if s.get("codec_type") == "audio"]
 
     duration_s = float(fmt.get("duration") or 0.0)
+    stream_tags = [s.get("tags") or {} for s in data.get("streams", [])]
     if not audio_streams:
-        return MediaMetadata(duration_s=duration_s, has_audio=False, raw_tags=tags)
+        return MediaMetadata(duration_s=duration_s, has_audio=False, raw_tags=tags, stream_tags=stream_tags)
 
     st = audio_streams[0]
     creation = tags.get("creation_time") or (st.get("tags") or {}).get("creation_time")
@@ -54,6 +56,7 @@ def probe_media(media_path: str) -> MediaMetadata:
         channels=int(st["channels"]) if st.get("channels") else None,
         has_audio=True,
         raw_tags=tags,
+        stream_tags=stream_tags,
     )
 
 
@@ -69,7 +72,7 @@ def normalize_to_wav(media_path: str, out_wav: str, fs: int = 8000) -> str:
         "-c:a", "pcm_s16le",
         out_wav,
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=1800)
     if res.returncode != 0 or not os.path.exists(out_wav):
         raise RuntimeError(f"ffmpeg audio extraction failed: {res.stderr.strip()}")
     return out_wav
@@ -118,9 +121,11 @@ def run_gatekeeper(
             "events": [],
         }
 
-    # Pick strongest detections by score_z, then order chronologically
-    selected = sorted(boxes, key=lambda b: -b["score_z"])[:max_events]
+    # Consider a couple of spare detections so one implausible ridge does not cost the second flyover.
+    # Candidates are numbered chronologically; the strongest plausible ones are kept afterwards.
+    selected = sorted(boxes, key=lambda b: -b["score_z"])[: max_events + 2]
     selected.sort(key=lambda b: b["t0"])
+    plausible: List[Dict[str, Any]] = []
 
     c = float(physics.sound_speed(temp_c)) if temp_c is not None else 343.0
     corr = float(np.sqrt(win_s / hop_s))
@@ -195,7 +200,7 @@ def run_gatekeeper(
         )
 
         if not implausible:
-            event_paths.append(event_json)
+            plausible.append({"path": event_json, "score_z": box["score_z"], "t0": box["t0"], "name": f"e{idx}"})
 
         events_summary.append({
             "name": f"e{idx}",
@@ -214,6 +219,13 @@ def run_gatekeeper(
             "trace_png": trace_png,
             "fit_png": fit_png,
         })
+
+    chosen = sorted(plausible, key=lambda p: -p["score_z"])[:max_events]
+    chosen.sort(key=lambda p: p["t0"])
+    event_paths = [p["path"] for p in chosen]
+    chosen_names = {p["name"] for p in chosen}
+    for ev in events_summary:
+        ev["selected"] = ev["name"] in chosen_names
 
     if not event_paths:
         return {
