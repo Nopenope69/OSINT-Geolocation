@@ -251,6 +251,14 @@
         </div>
       </div>
       <div class="check">
+        <input id="useAtmo" type="checkbox" checked />
+        <label for="useAtmo">Correct aircraft altitudes (geoid height + QNH from the nearest METAR)</label>
+      </div>
+      <div>
+        <label for="qnh">QNH override (hPa, optional)</label>
+        <input id="qnh" type="number" step="0.1" min="900" max="1090" placeholder="from METAR" />
+      </div>
+      <div class="check">
         <input id="useDem" type="checkbox" checked />
         <label for="useDem">Download Copernicus 30 m terrain for the search area</label>
       </div>
@@ -374,7 +382,7 @@
       const base = `/api/jobs/${encodeURIComponent(job.job_id)}/artifacts/`;
       if (job.gatekeeper && job.gatekeeper.spec_png) items.push({ label: 'Whitened Spectrogram', url: base + job.gatekeeper.spec_png });
       ((job.gatekeeper && job.gatekeeper.events) || []).forEach(ev => {
-        if (ev.fit_png) items.push({ label: `${ev.name} Doppler Fit (v=${(ev.v_ms || 0).toFixed(1)} m/s)${ev.selected === false ? ' – not used' : ''}`, url: base + ev.fit_png });
+        if (ev.fit_png) items.push({ label: `${ev.name} Doppler Fit (v=${(ev.v_ms || 0).toFixed(1)} m/s)${ev.selected === false ? ', not used' : ''}${(ev.notes || []).length ? ` · ${ev.notes.length} note(s) in log` : ''}`, url: base + ev.fit_png });
       });
       if (job.result && job.result.heatmap_png) items.push({ label: 'Score Heatmap', url: base + job.result.heatmap_png });
       const key = items.map(i => i.url).join('|');
@@ -427,6 +435,8 @@
           <div class="metric"><span>Matched Flights</span><strong>${esc(b.flight1 || '-')} / ${esc(b.flight2 || '-')}</strong></div>
           <div class="metric"><span>0.9 Region Radius</span><strong>${Math.round(r.region_max_radius_m || 0)} m</strong></div>
           <div class="metric"><span>Elevation</span><strong>${esc((r.dem && r.dem.mode) || '-')}</strong></div>
+          ${r.atmosphere ? `<div class="metric"><span>Altitude datum</span><strong>N ${Number(r.atmosphere.geoid_n_m).toFixed(1)} m, QNH ${Number(r.atmosphere.qnh_used_hpa).toFixed(1)} hPa</strong></div>
+          <div class="alt">${r.atmosphere.metar ? `METAR ${esc(r.atmosphere.metar.icao)} ${esc(r.atmosphere.metar.valid)}, ${esc(r.atmosphere.metar.dist_km)} km` : esc((r.atmosphere.notes || []).join('; '))}</div>` : ''}
           ${r.truth_error_m !== undefined ? `<div class="metric"><span>Blind Truth Error</span><strong>${esc(r.truth_error_m)} m</strong></div>` : ''}
           ${timeSummary(job)}${alts}`;
         renderResultOnMap(r);
@@ -505,6 +515,8 @@
       const tc = $('tempC').value;
       if (tc !== '') fd.append('temp_c', tc);
       fd.append('allow_dem_download', $('useDem').checked ? 'true' : 'false');
+      fd.append('auto_atmosphere', $('useAtmo').checked ? 'true' : 'false');
+      if ($('qnh').value !== '') fd.append('qnh_hpa', $('qnh').value);
       submitJob('/api/jobs/upload', { method: 'POST', body: fd });
     });
   </script>

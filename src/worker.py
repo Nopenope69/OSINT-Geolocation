@@ -1,5 +1,6 @@
 """Step 4: Async background worker orchestrating the 5-stage Doppler geolocation pipeline."""
 import csv
+import datetime as dt
 import json
 import math
 import os
@@ -11,7 +12,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import adsb_cache, adsb_fetch, config, country_finder, dem_cache, ingest, timeutil
+from . import adsb_cache, adsb_fetch, atmosphere, config, country_finder, dem_cache, ingest, timeutil
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=2)
 _LOCK = threading.Lock()
@@ -283,6 +284,8 @@ def _run_pipeline(
     allow_dem_download: bool = False,
     tz_name: str = "UTC",
     use_metadata_time: bool = True,
+    auto_atmosphere: bool = True,
+    qnh_hpa: Optional[float] = None,
     truth_observer: Optional[Dict[str, Any]] = None,
 ) -> None:
     workdir = _JOBS[job_id]["workdir"]
@@ -329,7 +332,13 @@ def _run_pipeline(
                 for ev in gk.get("events", [])
             ],
         }
+        gk_public["notes"] = gk.get("notes", [])
         _update_job(job_id, gatekeeper=gk_public)
+        for note in gk.get("notes", []):
+            _append_log(job_id, f"Detector: {note}")
+        for ev in gk.get("events", []):
+            for note in ev.get("notes") or []:
+                _append_log(job_id, f"{ev['name']}: {note}")
         if not gk["passed"]:
             _append_log(job_id, f"Gatekeeper stopped job: {gk['reason']}")
             _update_job(job_id, status="failed", stage="gatekeeper_rejected", progress_pct=100, error=gk["reason"])
@@ -359,15 +368,16 @@ def _run_pipeline(
             if not adsb_src:
                 raise PipelineError("No ADS-B source given.")
             srcs = [adsb_src]
-        _append_log(job_id, "Building track cache...")
-        adsb_info = adsb_cache.get_or_ingest_tracks(srcs, win0, win1, ingest_bbox)
-        adsb_info["provider"] = adsb_provider
-        _update_job(job_id, adsb=adsb_info, progress_pct=55)
-        _append_log(job_id, f"Tracks ready (cache_hit={adsb_info['cache_hit']}, format={adsb_info['format']}).")
+        if bbox is None:
+            _append_log(job_id, "Building country-wide track cache for the hotspot scan...")
+            adsb_info = adsb_cache.get_or_ingest_tracks(srcs, win0, win1, ingest_bbox)
+            adsb_info["provider"] = adsb_provider
+            _update_job(job_id, adsb=adsb_info, progress_pct=55)
+            _append_log(job_id, f"Tracks ready (cache_hit={adsb_info['cache_hit']}, format={adsb_info['format']}).")
 
         # Candidate areas: the user's bbox, or up to 3 country-wide ΔT hotspots
         if bbox is not None:
-            areas = [("", bbox)]
+            areas = [("", bbox, None)]
         else:
             _append_log(job_id, f"Scanning '{country}' for ΔT flyover intersections...")
             loaded_events = []
@@ -382,28 +392,63 @@ def _run_pipeline(
                 )
             _append_log(job_id, f"Found {len(hotspots)} hotspot(s): " + "; ".join(
                 f"{h['center_lat']:.3f},{h['center_lon']:.3f} (ΔT err {h['dt_err_s']:.1f}s)" for h in hotspots))
-            areas = [(f"hs{i + 1}", h["bbox"]) for i, h in enumerate(hotspots)]
+            areas = [(f"hs{i + 1}", h["bbox"], h.get("t_unix")) for i, h in enumerate(hotspots)]
 
         # Stages 4-5 per area: elevation, search, emission-time scoring
         results: List[Dict[str, Any]] = []
         failures: List[str] = []
-        for i, (sub, area) in enumerate(areas):
+        for i, (sub, area, area_t) in enumerate(areas):
             label = sub or "search area"
             pct = 60 + int(35 * i / len(areas))
             _update_job(job_id, stage="geolocating", progress_pct=pct)
+
+            # Altitude datum for this area: geoid height + QNH (and temperature) from the nearest METAR
+            lat_c, lon_c = 0.5 * (area[0] + area[1]), 0.5 * (area[2] + area[3])
+            if clock_iso:
+                t_ref = timeutil.parse_user_time(clock_iso) + dt.timedelta(seconds=meta.duration_s / 2)
+            elif area_t is not None:
+                t_ref = dt.datetime.fromtimestamp(area_t, dt.timezone.utc)
+            else:
+                t_ref = timeutil.parse_user_time(win0) + (timeutil.parse_user_time(win1)
+                                                          - timeutil.parse_user_time(win0)) / 2
+            if auto_atmosphere:
+                cond = atmosphere.local_conditions(lat_c, lon_c, t_ref)
+            else:
+                cond = {"geoid_n_m": 0.0, "qnh_hpa": None, "temp_c": None, "metar": None,
+                        "notes": ["altitude corrections off (geoid N = 0, QNH 1013.25 hPa)"]}
+            area_qnh = qnh_hpa if qnh_hpa is not None else cond["qnh_hpa"]
+            area_temp = temp_c if temp_c is not None else cond["temp_c"]
+            m = cond.get("metar") or {}
+            _append_log(job_id, f"[{label}] altitude datum: geoid N {cond['geoid_n_m']:+.1f} m, QNH "
+                                + (f"{area_qnh:.1f} hPa" if area_qnh else "1013.25 hPa (standard)")
+                                + (" (you entered it)" if qnh_hpa is not None else
+                                   f" from {m['icao']} {m['valid']} ({m['dist_km']:.0f} km)" if m else "")
+                                + (f", ground temp {area_temp:.1f} °C" if area_temp is not None else ""))
+            for note in cond.get("notes", []):
+                _append_log(job_id, f"[{label}] {note}")
+
+            area_tracks = adsb_cache.get_or_ingest_tracks(srcs, win0, win1, area, qnh_hpa=area_qnh,
+                                                          geoid_n=cond["geoid_n_m"])
+            if bbox is not None:
+                adsb_info = {**area_tracks, "provider": adsb_provider}
+                _update_job(job_id, adsb=adsb_info)
+                _append_log(job_id, f"Tracks ready (cache_hit={area_tracks['cache_hit']}, "
+                                    f"format={area_tracks['format']}).")
             dem_info = dem_cache.prepare_elevation(area, default_elev_m=ground_elev_m,
                                                    allow_download=allow_dem_download)
             _append_log(job_id, f"[{label}] elevation: {dem_info['mode']} ({dem_info['note']})")
             _append_log(job_id, f"[{label}] running 200 m search funnel and emission-time scoring...")
             try:
-                res = _search_and_score(workdir, sub, adsb_info["tracks_path"], gk, area, meta.duration_s,
-                                        dem_info, temp_c, clock_iso, clock_tol)
+                res = _search_and_score(workdir, sub, area_tracks["tracks_path"], gk, area, meta.duration_s,
+                                        dem_info, area_temp, clock_iso, clock_tol)
             except PipelineError as exc:
                 failures.append(f"{label}: {exc}")
                 _append_log(job_id, f"[{label}] no result: {exc}")
                 continue
             res["dem"] = dem_info
             res["area_label"] = label
+            res["atmosphere"] = {**cond, "qnh_used_hpa": area_qnh or 1013.25, "temp_used_c": area_temp}
+            res["tracks_path"] = area_tracks["tracks_path"]
             b = res["best"]
             _append_log(job_id, f"[{label}] best {b['lat']:.5f},{b['lon']:.5f} score {b.get('total', 0):.3f} "
                                 f"| {res.get('verdict')}")
@@ -423,7 +468,8 @@ def _run_pipeline(
 
         best = result["best"]
         matched_flights = [f for f in (best.get("flight1"), best.get("flight2")) if f]
-        tracks_geojson = adsb_cache.extract_flight_tracks_geojson(adsb_info["tracks_path"], matched_flights)
+        tracks_geojson = adsb_cache.extract_flight_tracks_geojson(result["tracks_path"], matched_flights)
+        result.pop("tracks_path", None)
         with open(os.path.join(workdir, "tracks.geojson"), "w", encoding="utf-8") as fh:
             json.dump(tracks_geojson, fh)
         result["tracks_geojson"] = tracks_geojson
@@ -470,6 +516,7 @@ def submit_demo_job(seed: int = 23) -> Dict[str, Any]:
                 bbox=tuple(truth["bbox"]),
                 ground_elev_m=250.0,
                 use_metadata_time=False,
+                auto_atmosphere=False,  # the simulator writes standard-QNH, N = 0 altitudes
                 truth_observer=truth.get("observer"),
             )
         except Exception as exc:  # noqa: BLE001
@@ -495,8 +542,12 @@ def submit_upload_job(
     allow_dem_download: bool = False,
     tz_name: str = "UTC",
     use_metadata_time: bool = True,
+    auto_atmosphere: bool = True,
+    qnh_hpa: Optional[float] = None,
 ) -> Dict[str, Any]:
     params = {
+        "auto_atmosphere": auto_atmosphere,
+        "qnh_hpa": qnh_hpa,
         "media_path": os.path.basename(media_path),
         "adsb_provider": adsb_provider,
         "adsb_src": adsb_src,
@@ -530,5 +581,7 @@ def submit_upload_job(
         allow_dem_download=allow_dem_download,
         tz_name=tz_name,
         use_metadata_time=use_metadata_time,
+        auto_atmosphere=auto_atmosphere,
+        qnh_hpa=qnh_hpa,
     )
     return job

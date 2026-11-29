@@ -78,6 +78,50 @@ def normalize_to_wav(media_path: str, out_wav: str, fs: int = 8000) -> str:
     return out_wav
 
 
+def _overlap_frac(a0: float, a1: float, b0: float, b1: float) -> float:
+    inter = max(0.0, min(a1, b1) - max(a0, b0))
+    return inter / max(b1 - b0, 1e-9)
+
+
+def _split_merged(spec, box: Dict[str, Any], fmin: float, fmax: float, fine_cache: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Re-detect a warned box with short windows (upstream: detect --window 20 --step 5).
+
+    Returns clean descending sub-events inside the box, or [] if the finer pass does not separate it.
+    """
+    if "events" not in fine_cache:
+        try:
+            fine_cache["events"] = audio.detect_events(spec, fmin=fmin, fmax=fmax, win_s=20.0, step_s=5.0)
+        except Exception:  # noqa: BLE001 - a failed refinement just keeps the original box
+            fine_cache["events"] = []
+    subs = [e for e in fine_cache["events"]
+            if e.get("trend", "descending") == "descending" and not e.get("warnings")
+            and _overlap_frac(box["t0"], box["t1"], e["t0"], e["t1"]) >= 0.6]
+    return subs if len(subs) >= 2 else []
+
+
+def fit_notes(fit: Dict[str, Any], split: Optional[Dict[str, Any]], cons: Dict[str, Any], corr: float) -> List[str]:
+    """The diagnostic notes upstream `afg_cli.py fit` prints, so the UI shows the same warnings."""
+    notes: List[str] = []
+    rr = fit.get("rms_right_hz") or 0.0
+    asym = (fit.get("rms_left_hz") or 0.0) / rr if rr else float("nan")
+    if np.isfinite(asym) and (asym > 2 or asym < 0.5):
+        notes.append("left/right residual asymmetry: the aircraft probably turned or changed speed")
+    if split and abs(split["v_out"] - split["v_in"]) > 0.08 * fit["v"]:
+        notes.append(f"approach/recede speeds differ ({split['v_in']:.0f} vs {split['v_out']:.0f} m/s): speed or "
+                     "climb changed during the pass; v and d are individually biased, k = v²/d still holds")
+    if fit.get("sigma_inflation", 0) > 1.2 * corr:
+        notes.append(f"residuals stay correlated over {fit.get('resid_corr_time', 0):.0f} points (turn, power change "
+                     "or a trace along a wrong path): uncertainties widened")
+    if cons.get("d_fit_max") and (cons["d_max"] > 3 * cons["d_fit_max"] or cons["d_min"] < cons["d_fit_min"] / 3):
+        notes.append(f"search distance window {cons['d_min']:.0f}-{cons['d_max']:.0f} m follows from the speed and k "
+                     "windows rather than the distance fit, so distance is only loosely constrained")
+    if fit["d"] < 150:
+        notes.append("very small CPA distance: could be a ground vehicle or drone, not an aircraft")
+    if fit["v"] < 25:
+        notes.append("speed < 25 m/s: likely road vehicle, boat, drone or hovering helicopter")
+    return notes
+
+
 def run_gatekeeper(
     wav_path: str,
     workdir: str,
@@ -90,8 +134,10 @@ def run_gatekeeper(
 ) -> Dict[str, Any]:
     """Compute whitened spectrogram, detect Doppler candidates, trace Viterbi ridges, and fit parameters.
 
-    Fails fast with passed=False if no plausible aircraft Doppler curves are detected,
-    avoiding wasted ADS-B queries and grid compute.
+    Follows the upstream detector's judgement: flat tones are set aside (a fly-over always falls in
+    frequency; rising ones are already rejected by detect), boxes flagged as holding more than one pass
+    are re-detected with short windows and split, and warned boxes that cannot be split rank below clean
+    ones. Fails fast with passed=False when nothing plausible remains.
     """
     os.makedirs(workdir, exist_ok=True)
     x, fs, _ = audio.load_audio(wav_path, fs=8000, channel="mix")
@@ -109,78 +155,112 @@ def run_gatekeeper(
     dump_json(boxes, os.path.join(workdir, "boxes.json"))
     dump_json(det_info, os.path.join(workdir, "boxes.diag.json"))
 
-    if not boxes:
-        return {
-            "passed": False,
-            "reason": "No acoustic Doppler curves detected above background noise.",
-            "spec_path": spec_path,
-            "spec_png": spec_png,
-            "duration_s": float(spec["duration"]),
-            "detection_info": det_info,
-            "boxes": [],
-            "events": [],
-        }
+    notes: List[str] = [f"detection status: {det_info.get('status')}"] + list(det_info.get("reasons", []))
+    for r in det_info.get("rejected", []):
+        notes.append(f"set aside a rising tone at {r.get('core_t0', 0):.0f}-{r.get('core_t1', 0):.0f} s (not a fly-over)")
 
-    # Consider a couple of spare detections so one implausible ridge does not cost the second flyover.
-    # Candidates are numbered chronologically; the strongest plausible ones are kept afterwards.
-    selected = sorted(boxes, key=lambda b: -b["score_z"])[: max_events + 2]
+    def _fail(reason: str, events=None) -> Dict[str, Any]:
+        return {"passed": False, "reason": reason, "spec_path": spec_path, "spec_png": spec_png,
+                "duration_s": float(spec["duration"]), "detection_info": det_info, "boxes": boxes,
+                "events": events or [], "notes": notes}
+
+    if not boxes:
+        return _fail("No acoustic Doppler curves detected above background noise.")
+
+    # 1) Honour the trend label: only descending ridges can be fly-overs.
+    candidates: List[Dict[str, Any]] = []
+    set_aside: List[Dict[str, Any]] = []
+    fine_cache: Dict[str, Any] = {}
+    for b in boxes:
+        if b.get("trend", "descending") != "descending":
+            # Upstream keeps 'flat' ridges (a distant or partial pass looks flat too) but they cannot be told
+            # apart from fans or hum, so they only fill a slot when too few descending ridges exist.
+            set_aside.append({**b, "why": "flat tone: no clear Doppler fall; used only as a last resort"})
+            continue
+        if b.get("warnings"):
+            subs = _split_merged(spec, b, fmin, fmax, fine_cache)
+            if subs:
+                notes.append(f"split the box at {b['t0']:.0f}-{b['t1']:.0f} s into {len(subs)} passes "
+                             "(finer detection window)")
+                candidates.extend({**sb, "split_from": [b["t0"], b["t1"]]} for sb in subs)
+                continue
+        candidates.append(b)
+    for sa in set_aside:
+        notes.append(f"set aside {sa['t0']:.0f}-{sa['t1']:.0f} s: {sa['why']}")
+
+    def tier(b: Dict[str, Any]) -> int:
+        return 2 if b.get("trend", "descending") != "descending" else (1 if b.get("warnings") else 0)
+
+    if len(candidates) < max_events:
+        candidates.extend(set_aside)
+
+    # 2) Rank: clean descending, then warned, then flat; strongest first within a tier. Keep two spares.
+    ranked = sorted(candidates, key=lambda b: (tier(b), -b["score_z"]))
+    selected = ranked[: max_events + 2]
     selected.sort(key=lambda b: b["t0"])
-    plausible: List[Dict[str, Any]] = []
 
     c = float(physics.sound_speed(temp_c)) if temp_c is not None else 343.0
     corr = float(np.sqrt(win_s / hop_s))
-    event_paths: List[str] = []
     events_summary: List[Dict[str, Any]] = []
+    plausible: List[Dict[str, Any]] = []
 
     for idx, box in enumerate(selected, start=1):
-        trace_csv = os.path.join(workdir, f"e{idx}.csv")
-        trace_png = os.path.join(workdir, f"e{idx}.png")
-        fit_png = os.path.join(workdir, f"e{idx}.fit.png")
-        event_json = os.path.join(workdir, f"e{idx}.json")
+        name = f"e{idx}"
+        trace_csv = os.path.join(workdir, f"{name}.csv")
+        trace_png = os.path.join(workdir, f"{name}.png")
+        fit_png = os.path.join(workdir, f"{name}.fit.png")
+        event_json = os.path.join(workdir, f"{name}.json")
+        ev_notes = list(box.get("warnings") or [])
 
-        t_tr, f_tr, s_tr = audio.trace_curve(
-            spec,
-            t0=box["t0"],
-            t1=box["t1"],
-            fmin=box["fmin"],
-            fmax=box["fmax"],
-            n_harm=3,
-        )
+        t_tr, f_tr, s_tr = audio.trace_curve(spec, t0=box["t0"], t1=box["t1"], fmin=box["fmin"],
+                                             fmax=box["fmax"], n_harm=3)
+        cover = float(t_tr.max() - t_tr.min()) / max(box["t1"] - box["t0"], 1e-9) if t_tr.size else 0.0
+        if cover < 0.5:
+            # Upstream hint: a turning or accelerating aircraft can rise before it falls
+            t2, f2, s2 = audio.trace_curve(spec, t0=box["t0"], t1=box["t1"], fmin=box["fmin"],
+                                           fmax=box["fmax"], n_harm=3, monotone=False)
+            if t2.size > t_tr.size:
+                t_tr, f_tr, s_tr = t2, f2, s2
+                ev_notes.append(f"trace covered {cover:.0%} of the box; re-traced allowing rising pitch")
+            else:
+                ev_notes.append(f"trace covers only {cover:.0%} of the box")
+
         with open(trace_csv, "w", encoding="utf-8", newline="") as fh:
             fh.write(f"# win_s={spec['win_s']} hop_s={spec['hop_s']} spec={os.path.abspath(spec_path)}\n")
             fh.write("t,f,snr_db\n")
             for row in zip(t_tr, f_tr, s_tr):
                 fh.write("%.3f,%.4f,%.2f\n" % row)
+        audio.plot_spec(spec, trace_png, box["t0"], box["t1"], box["fmin"], box["fmax"],
+                        points=(t_tr, f_tr), title=f"trace {name}")
 
-        audio.plot_spec(
-            spec, trace_png, box["t0"], box["t1"], box["fmin"], box["fmax"],
-            points=(t_tr, f_tr), title=f"trace e{idx}",
-        )
-
+        base = {"name": name, "t0": box["t0"], "t1": box["t1"], "fmin": box["fmin"], "fmax": box["fmax"],
+                "score_z": box["score_z"], "trend": box.get("trend"), "drop_pct": box.get("drop_pct"),
+                "split_from": box.get("split_from"), "warned": bool(box.get("warnings"))}
         if t_tr.size < 6:
-            events_summary.append({
-                "name": f"e{idx}",
-                "t0": box["t0"],
-                "t1": box["t1"],
-                "fmin": box["fmin"],
-                "fmax": box["fmax"],
-                "score_z": box["score_z"],
-                "implausible": ["too few traced points"],
-            })
+            events_summary.append({**base, "implausible": ["too few traced points"], "notes": ev_notes})
             continue
 
-        fit = physics.fit_linear(t_tr, f_tr, c=c, corr_factor=corr)
+        try:
+            fit = physics.fit_linear(t_tr, f_tr, c=c, corr_factor=corr)
+        except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+            # e.g. "traced curve does not decrease in frequency": not a single fly-by
+            events_summary.append({**base, "implausible": [f"fit failed: {exc}"], "notes": ev_notes,
+                                   "trace_png": trace_png})
+            continue
         split = physics.fit_split(t_tr, f_tr, fit, c=c, corr_factor=corr)
-        cons = physics.search_constraints(fit, alt=split)
+        # Upstream: relative sound-speed uncertainty 0.04 by default, 0.01 when the temperature is known
+        cons = physics.search_constraints(fit, c_rel_uncert=0.01 if temp_c is not None else 0.04, alt=split)
         implausible = physics.plausibility(fit)
+        ev_notes.extend(fit_notes(fit, split, cons, corr))
 
         payload = {
-            "name": f"e{idx}",
+            "name": name,
             "trace_csv": os.path.abspath(trace_csv),
             "fit": {k: v for k, v in fit.items() if k != "cov"},
             "fit_split": split,
             "constraints": cons,
             "half_span_s": float(max(fit["t_cpa_rx"] - t_tr.min(), t_tr.max() - fit["t_cpa_rx"])),
+            "notes": ev_notes,
             "implausible": implausible,
         }
         dump_json(payload, event_json)
@@ -196,31 +276,29 @@ def run_gatekeeper(
             spec, fit_png, float(t_tr.min() - 10), float(t_tr.max() + 10),
             float(f_tr.min() - 5), float(f_tr.max() + 5),
             points=(t_tr, f_tr), overlays=ovs,
-            title=f"fit e{idx}: f0={fit['f0']:.1f}Hz v={fit['v']:.1f}m/s d={fit['d']:.0f}m",
+            title=f"fit {name}: f0={fit['f0']:.1f}Hz v={fit['v']:.1f}m/s d={fit['d']:.0f}m",
         )
 
         if not implausible:
-            plausible.append({"path": event_json, "score_z": box["score_z"], "t0": box["t0"], "name": f"e{idx}"})
+            vehicle = fit["d"] < 150 or fit["v"] < 25
+            plausible.append({"path": event_json, "score_z": box["score_z"], "t0": box["t0"], "name": name,
+                              "rank": (max(tier(box), 1 if vehicle else 0), -box["score_z"])})
 
         events_summary.append({
-            "name": f"e{idx}",
-            "t0": box["t0"],
-            "t1": box["t1"],
-            "fmin": box["fmin"],
-            "fmax": box["fmax"],
-            "score_z": box["score_z"],
+            **base,
             "t_cpa_rx": fit.get("t_cpa_rx"),
             "f0": fit.get("f0"),
             "v_ms": fit.get("v"),
             "d_m": fit.get("d"),
             "k": fit.get("k"),
             "implausible": implausible,
+            "notes": ev_notes,
             "event_json": event_json,
             "trace_png": trace_png,
             "fit_png": fit_png,
         })
 
-    chosen = sorted(plausible, key=lambda p: -p["score_z"])[:max_events]
+    chosen = sorted(plausible, key=lambda p: p["rank"])[:max_events]
     chosen.sort(key=lambda p: p["t0"])
     event_paths = [p["path"] for p in chosen]
     chosen_names = {p["name"] for p in chosen}
@@ -228,16 +306,12 @@ def run_gatekeeper(
         ev["selected"] = ev["name"] in chosen_names
 
     if not event_paths:
-        return {
-            "passed": False,
-            "reason": "Detected candidate ridges, but all failed physical Doppler plausibility checks.",
-            "spec_path": spec_path,
-            "spec_png": spec_png,
-            "duration_s": float(spec["duration"]),
-            "detection_info": det_info,
-            "boxes": boxes,
-            "events": events_summary,
-        }
+        only_flat = all(tier(b) == 2 for b in selected)
+        return _fail("Only flat tones were found, and none fits a fly-over's falling pitch." if only_flat else
+                     "Detected candidate ridges, but all failed physical Doppler plausibility checks.",
+                     events_summary)
+    if any(tier(b) == 2 for b in selected if f"e{selected.index(b) + 1}" in chosen_names):
+        notes.append("a flat ridge was used because too few falling ones were found: treat the result with care")
 
     return {
         "passed": True,
@@ -249,4 +323,5 @@ def run_gatekeeper(
         "boxes": boxes,
         "events": events_summary,
         "event_paths": event_paths,
+        "notes": notes,
     }

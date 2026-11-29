@@ -131,6 +131,7 @@ def find_candidate_hotspots(
                                     "dt_err_s": float(err_dt),
                                     "fid1": fid1,
                                     "fid2": fid2,
+                                    "t_unix": float(t1),
                                 }
 
     hits = list(best_by_cell.values())

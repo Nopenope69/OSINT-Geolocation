@@ -81,6 +81,8 @@ async def start_upload_job(
     temp_c: Optional[float] = Form(None),
     ground_elev_m: float = Form(250.0),
     allow_dem_download: bool = Form(False),
+    auto_atmosphere: bool = Form(True, description="Geoid height + QNH/temperature from the nearest METAR"),
+    qnh_hpa: Optional[float] = Form(None, description="Override QNH (hPa)"),
 ):
     # --- Validate everything before accepting the upload, so bad input fails fast with a 400.
     try:
@@ -111,6 +113,8 @@ async def start_upload_job(
     if not t0 and not use_metadata_time:
         raise HTTPException(status_code=400, detail="Enter a search window, or allow the file timestamp to be used")
 
+    if qnh_hpa is not None and not (900.0 <= qnh_hpa <= 1090.0):
+        raise HTTPException(status_code=400, detail="QNH must be between 900 and 1090 hPa")
     if adsb_provider not in ADSB_PROVIDERS:
         raise HTTPException(status_code=400, detail=f"adsb_provider must be one of {', '.join(ADSB_PROVIDERS)}")
     if adsb_provider == "local":
@@ -145,6 +149,8 @@ async def start_upload_job(
         allow_dem_download=allow_dem_download,
         tz_name=timezone,
         use_metadata_time=use_metadata_time,
+        auto_atmosphere=auto_atmosphere,
+        qnh_hpa=qnh_hpa,
     )
     return {"job_id": job["job_id"], "status": job["status"]}
 

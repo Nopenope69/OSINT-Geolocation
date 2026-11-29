@@ -24,6 +24,20 @@ Open `http://127.0.0.1:8000` and click **Run Blind Test** (or upload your own re
 - Times you type without an offset are read in the timezone you pick (the UI defaults to your computer's zone). They are never silently treated as UTC.
 - Files re-shared through WhatsApp, Telegram or social media usually lose their timestamp; enter the window by hand for those.
 
+## Altitude corrections
+
+Slant distance to the aircraft is almost 1:1 sensitive to altitude error near overhead, so each search area gets its own datum before tracks are built:
+
+- **Geoid height (EGM96, bundled):** ADS-B geometric altitude is height above the WGS84 ellipsoid; MSL = HAE − N. Over India N is strongly negative (about −53 m at Delhi, −86 m at Bangalore, −92 m at Chennai), so leaving it at 0 puts every aircraft that much too low.
+- **QNH and temperature (METAR):** pressure altitudes are corrected with the altimeter setting from the nearest airport report within 200 km and 90 minutes (Iowa Environmental Mesonet archive; stations from OurAirports). The temperature also sets the speed of sound if you did not enter one.
+- If the weather lookup fails, the job continues with 1013.25 hPa and says so in the log. You can also type a QNH yourself, or switch corrections off (the synthetic demo does, because the simulator writes uncorrected altitudes).
+
+The geoid grid in `src/data/egm96-5.npz` comes from the MIT-licensed [`egm96`](https://github.com/xneural-org/egm96) package (see `src/data/egm96-LICENSE.txt`).
+
+## Detector labels
+
+The gatekeeper follows the upstream detector's judgement: rising tones are rejected, flat tones (fans, hum) are only used when too few falling ridges exist, and boxes flagged as holding two merged passes are re-detected with 20 s windows and split. The same fit warnings the upstream `fit` command prints (turns, speed changes, "probably a ground vehicle") appear in the job log.
+
 ## ADS-B data
 
 - **adsb.lol (default)**: one archive per UTC day, about 3 GB, published a few hours after the day ends. The first job for a day streams the archive once and keeps only aircraft inside the chosen area (`data/adsb_raw/`); later jobs for the same day and area reuse it. Data licence: ODbL 1.0. Set `GITHUB_TOKEN` if you hit GitHub API rate limits.
