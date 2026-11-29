@@ -98,7 +98,8 @@ def test_probe_reads_real_container_timestamp(tmp_path):
 def _post(client, **data):
     files = {"file": ("a.wav", b"RIFF0000", "audio/wav")}
     base = {"adsb_provider": "local", "adsb_src": "/", "country": "india",
-            "start_iso": "2026-09-08T10:00", "end_iso": "2026-09-08T12:00", "timezone": "Asia/Kolkata"}
+            "start_iso": "2026-09-08T10:00", "end_iso": "2026-09-08T12:00", "timezone": "Asia/Kolkata",
+            "use_purpose": "osint_verification"}
     base.update(data)
     base = {k: v for k, v in base.items() if v is not None}
     return client.post("/api/jobs/upload", files=files, data=base)
@@ -118,6 +119,13 @@ def _post(client, **data):
     ({"adsb_src": "/definitely/not/here"}, "not found"),
     ({"adsb_provider": "carrier-pigeon"}, "adsb_provider"),
     ({"start_iso": None, "end_iso": None, "use_metadata_time": "false"}, "search window"),
+    ({"use_purpose": None}, "out of scope"),
+    ({"use_purpose": "stalking"}, "out of scope"),
+    ({"purpose_note": "where does this streamer live"}, "out of scope"),
+    ({"win_s": "10.0"}, "win_s"),
+    ({"fmin": "500", "fmax": "200"}, "fmin/fmax"),
+    ({"channel": "center"}, "channel"),
+    ({"tmin": "20", "tmax": "10"}, "tmax"),
 ])
 def test_upload_validation_returns_400(data, fragment):
     r = _post(TestClient(app), **data)
@@ -184,3 +192,30 @@ def test_days_covering_spans_midnight():
     t0 = dt.datetime(2026, 9, 8, 23, 0, tzinfo=UTC)
     t1 = dt.datetime(2026, 9, 9, 1, 0, tzinfo=UTC)
     assert adsb_fetch.days_covering(t0, t1) == [dt.date(2026, 9, 8), dt.date(2026, 9, 9)]
+
+
+def test_short_clip_gatekeeper_graceful(tmp_path):
+    import wave
+    import numpy as np
+    wav = str(tmp_path / "short.wav")
+    with wave.open(wav, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        wf.writeframes(np.zeros(4000, dtype=np.int16).tobytes())  # 0.5 s < 1.0 s window
+    gk = ingest.run_gatekeeper(wav, str(tmp_path / "gk"))
+    assert gk["passed"] is False
+    assert "too short" in gk["reason"].lower()
+
+
+def test_audit_log_and_report_endpoint():
+    from src import config
+    client = TestClient(app)
+    r = _post(client, purpose_note="OSINT test clip")
+    assert r.status_code == 200
+    job_id = r.json()["job_id"]
+    assert os.path.exists(config.AUDIT_LOG_PATH)
+    rep = client.get(f"/api/jobs/{job_id}/report")
+    assert rep.status_code == 200
+    assert f"Acoustic Geolocation Report ({job_id})" in rep.text
+    assert "Verification Checklist" in rep.text

@@ -18,6 +18,7 @@ ADSB_CACHE_DIR = os.path.join(DATA_DIR, "adsb_cache")
 DEM_CACHE_DIR = os.path.join(DATA_DIR, "dem_cache")
 ADSB_RAW_DIR = os.path.join(DATA_DIR, "adsb_raw")
 UPLOADS_DIR = os.path.join(DATA_DIR, "uploads")
+AUDIT_LOG_PATH = os.path.join(DATA_DIR, "audit.jsonl")
 
 # Upper bounds so a hung ffmpeg/search cannot hold a worker slot forever (seconds).
 SUBPROCESS_TIMEOUT_S = int(os.environ.get("OSINT_SUBPROCESS_TIMEOUT_S", "3600"))

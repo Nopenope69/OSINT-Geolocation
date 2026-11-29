@@ -131,6 +131,10 @@ def run_gatekeeper(
     fmin: float = 40.0,
     fmax: float = 400.0,
     temp_c: Optional[float] = None,
+    channel: str = "mix",
+    tmin: Optional[float] = None,
+    tmax: Optional[float] = None,
+    no_monotone: bool = False,
 ) -> Dict[str, Any]:
     """Compute whitened spectrogram, detect Doppler candidates, trace Viterbi ridges, and fit parameters.
 
@@ -140,10 +144,24 @@ def run_gatekeeper(
     ones. Fails fast with passed=False when nothing plausible remains.
     """
     os.makedirs(workdir, exist_ok=True)
-    x, fs, _ = audio.load_audio(wav_path, fs=8000, channel="mix")
-    spec = audio.compute_spectrogram(x, fs, win_s, hop_s, 20.0, 600.0, bg_window_s=120.0)
+    x, fs, _ = audio.load_audio(wav_path, fs=8000, channel=channel)
     spec_path = os.path.join(workdir, "rec.spec.npz")
     spec_png = os.path.join(workdir, "rec.png")
+    try:
+        spec = audio.compute_spectrogram(x, fs, win_s, hop_s, 20.0, 600.0, bg_window_s=120.0)
+    except ValueError as exc:
+        dur = float(len(x) / fs) if fs else 0.0
+        return {
+            "passed": False,
+            "reason": f"Audio too short ({dur:.2f} s) for {win_s:g} s analysis window: {exc}",
+            "spec_path": None,
+            "spec_png": None,
+            "duration_s": dur,
+            "detection_info": {"status": "insufficient", "reasons": [str(exc)], "rejected": [], "short_hits": []},
+            "boxes": [],
+            "events": [],
+            "notes": [f"audio duration {dur:.2f} s is shorter than the {win_s:g} s window"],
+        }
     audio.save_spec(spec, spec_path, wav_path)
     audio.plot_spec(
         spec, spec_png, 0.0, spec["duration"], 20.0, 600.0,
@@ -156,6 +174,9 @@ def run_gatekeeper(
     dump_json(det_info, os.path.join(workdir, "boxes.diag.json"))
 
     notes: List[str] = [f"detection status: {det_info.get('status')}"] + list(det_info.get("reasons", []))
+    if det_info.get("short_hits"):
+        notes.append(f"{len(det_info['short_hits'])} short tonal hit(s) below min_dur were seen; "
+                     "inspect the spectrogram or try a smaller win_s/hop_s")
     for r in det_info.get("rejected", []):
         notes.append(f"set aside a rising tone at {r.get('core_t0', 0):.0f}-{r.get('core_t1', 0):.0f} s (not a fly-over)")
 
@@ -213,9 +234,9 @@ def run_gatekeeper(
         ev_notes = list(box.get("warnings") or [])
 
         t_tr, f_tr, s_tr = audio.trace_curve(spec, t0=box["t0"], t1=box["t1"], fmin=box["fmin"],
-                                             fmax=box["fmax"], n_harm=3)
+                                             fmax=box["fmax"], n_harm=3, monotone=not no_monotone)
         cover = float(t_tr.max() - t_tr.min()) / max(box["t1"] - box["t0"], 1e-9) if t_tr.size else 0.0
-        if cover < 0.5:
+        if not no_monotone and cover < 0.5:
             # Upstream hint: a turning or accelerating aircraft can rise before it falls
             t2, f2, s2 = audio.trace_curve(spec, t0=box["t0"], t1=box["t1"], fmin=box["fmin"],
                                            fmax=box["fmax"], n_harm=3, monotone=False)
@@ -233,21 +254,32 @@ def run_gatekeeper(
         audio.plot_spec(spec, trace_png, box["t0"], box["t1"], box["fmin"], box["fmax"],
                         points=(t_tr, f_tr), title=f"trace {name}")
 
+        t_fit, f_fit = t_tr, f_tr
+        if tmin is not None or tmax is not None:
+            mask = np.ones(t_tr.size, dtype=bool)
+            if tmin is not None:
+                mask &= t_tr >= tmin
+            if tmax is not None:
+                mask &= t_tr <= tmax
+            t_fit, f_fit = t_tr[mask], f_tr[mask]
+            ev_notes.append(f"fitted time slice [{tmin if tmin is not None else '-inf'}, "
+                            f"{tmax if tmax is not None else '+inf'}] s ({t_fit.size}/{t_tr.size} pts)")
+
         base = {"name": name, "t0": box["t0"], "t1": box["t1"], "fmin": box["fmin"], "fmax": box["fmax"],
                 "score_z": box["score_z"], "trend": box.get("trend"), "drop_pct": box.get("drop_pct"),
                 "split_from": box.get("split_from"), "warned": bool(box.get("warnings"))}
-        if t_tr.size < 6:
+        if t_fit.size < 6:
             events_summary.append({**base, "implausible": ["too few traced points"], "notes": ev_notes})
             continue
 
         try:
-            fit = physics.fit_linear(t_tr, f_tr, c=c, corr_factor=corr)
+            fit = physics.fit_linear(t_fit, f_fit, c=c, corr_factor=corr)
         except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
             # e.g. "traced curve does not decrease in frequency": not a single fly-by
             events_summary.append({**base, "implausible": [f"fit failed: {exc}"], "notes": ev_notes,
                                    "trace_png": trace_png})
             continue
-        split = physics.fit_split(t_tr, f_tr, fit, c=c, corr_factor=corr)
+        split = physics.fit_split(t_fit, f_fit, fit, c=c, corr_factor=corr)
         # Upstream: relative sound-speed uncertainty 0.04 by default, 0.01 when the temperature is known
         cons = physics.search_constraints(fit, c_rel_uncert=0.01 if temp_c is not None else 0.04, alt=split)
         implausible = physics.plausibility(fit)

@@ -27,23 +27,26 @@ def get_country_bbox(country: str) -> Tuple[float, float, float, float]:
 def find_candidate_hotspots(
     tracks_npz: str,
     events: List[Dict],
-    max_hotspots: int = 3,
+    max_hotspots: int = 5,
     pad_deg: float = 0.35,
     cell_deg: float = 0.25,
 ) -> List[Dict]:
     """Find ~70km x 70km hotspot bounding boxes anywhere in a country-scale tracks.npz.
 
-    Uses the fixed time offset ΔT = t_cpa2 - t_cpa1 between two flyovers and their
-    speed windows to locate all geographic cells where matching aircraft crossed
-    ΔT seconds apart—without scanning a 200m grid over the entire country.
+    Uses the fixed time offset ΔT = t_cpa2 - t_cpa1 between two flyovers (adjusted for
+    differential sound travel time (d2 - d1)/c) and their speed windows to locate all
+    geographic cells where matching aircraft crossed ΔT seconds apart.
     """
     if len(events) < 2:
         raise ValueError("Country-wide search requires at least 2 detected Doppler flyovers (to lock ΔT).")
 
     e1, e2 = events[0], events[1]
     c1, c2 = e1["constraints"], e2["constraints"]
-    dt_target = float(c2["t_rec"] - c1["t_rec"])
-    dt_tol = float(c1.get("t_tol", 8.0) + c2.get("t_tol", 8.0) + 45.0)
+    d1 = float((e1.get("fit") or {}).get("d") or 0.0)
+    d2 = float((e2.get("fit") or {}).get("d") or 0.0)
+    prop_shift_s = (d2 - d1) / 343.0 if (d1 > 0 and d2 > 0) else 0.0
+    dt_target = float(c2["t_rec"] - c1["t_rec"]) - prop_shift_s
+    dt_tol = float(c1.get("t_tol", 8.0) + c2.get("t_tol", 8.0) + 50.0)
 
     fl = Flights(tracks_npz)
     v1_min, v1_max = float(c1["v_min"]), float(c1["v_max"])

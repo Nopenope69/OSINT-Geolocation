@@ -281,11 +281,19 @@ def _run_pipeline(
     rec_start_tol: Optional[float] = None,
     temp_c: Optional[float] = None,
     ground_elev_m: float = 250.0,
-    allow_dem_download: bool = False,
+    allow_dem_download: bool = True,
     tz_name: str = "UTC",
     use_metadata_time: bool = True,
     auto_atmosphere: bool = True,
     qnh_hpa: Optional[float] = None,
+    win_s: float = 1.0,
+    hop_s: float = 0.2,
+    fmin: float = 40.0,
+    fmax: float = 400.0,
+    channel: str = "mix",
+    tmin: Optional[float] = None,
+    tmax: Optional[float] = None,
+    no_monotone: bool = False,
     truth_observer: Optional[Dict[str, Any]] = None,
 ) -> None:
     workdir = _JOBS[job_id]["workdir"]
@@ -317,12 +325,16 @@ def _run_pipeline(
         # Stage 2: Gatekeeper
         _update_job(job_id, stage="gatekeeper", progress_pct=25)
         _append_log(job_id, "Running whitened spectrogram + Viterbi Doppler gatekeeper...")
-        gk = ingest.run_gatekeeper(wav_path, os.path.join(workdir, "gk"), temp_c=temp_c)
+        gk = ingest.run_gatekeeper(
+            wav_path, os.path.join(workdir, "gk"), win_s=win_s, hop_s=hop_s,
+            fmin=fmin, fmax=fmax, temp_c=temp_c, channel=channel,
+            tmin=tmin, tmax=tmax, no_monotone=no_monotone,
+        )
         gk_public = {
             "passed": gk["passed"],
             "reason": gk["reason"],
             "duration_s": gk["duration_s"],
-            "spec_png": "gk/rec.png",
+            "spec_png": "gk/rec.png" if gk.get("spec_png") else None,
             "events": [
                 {
                     **{k: v for k, v in ev.items() if k not in ("event_json", "trace_png", "fit_png")},
@@ -384,7 +396,7 @@ def _run_pipeline(
             for ep in gk["event_paths"]:
                 with open(ep, encoding="utf-8") as efh:
                     loaded_events.append(json.load(efh))
-            hotspots = country_finder.find_candidate_hotspots(adsb_info["tracks_path"], loaded_events, max_hotspots=3)
+            hotspots = country_finder.find_candidate_hotspots(adsb_info["tracks_path"], loaded_events, max_hotspots=5)
             if not hotspots:
                 raise PipelineError(
                     f"No matching 2-flyover ΔT intersections found across '{country}' in {win0}..{win1}. "
@@ -515,6 +527,7 @@ def submit_demo_job(seed: int = 23) -> Dict[str, Any]:
                 end_iso=truth["day_window"][1],
                 bbox=tuple(truth["bbox"]),
                 ground_elev_m=250.0,
+                allow_dem_download=False,
                 use_metadata_time=False,
                 auto_atmosphere=False,  # the simulator writes standard-QNH, N = 0 altitudes
                 truth_observer=truth.get("observer"),
@@ -539,13 +552,33 @@ def submit_upload_job(
     rec_start_tol: Optional[float] = None,
     temp_c: Optional[float] = None,
     ground_elev_m: float = 250.0,
-    allow_dem_download: bool = False,
+    allow_dem_download: bool = True,
     tz_name: str = "UTC",
     use_metadata_time: bool = True,
     auto_atmosphere: bool = True,
     qnh_hpa: Optional[float] = None,
+    use_purpose: Optional[str] = None,
+    purpose_note: Optional[str] = None,
+    win_s: float = 1.0,
+    hop_s: float = 0.2,
+    fmin: float = 40.0,
+    fmax: float = 400.0,
+    channel: str = "mix",
+    tmin: Optional[float] = None,
+    tmax: Optional[float] = None,
+    no_monotone: bool = False,
 ) -> Dict[str, Any]:
     params = {
+        "use_purpose": use_purpose,
+        "purpose_note": purpose_note,
+        "win_s": win_s,
+        "hop_s": hop_s,
+        "fmin": fmin,
+        "fmax": fmax,
+        "channel": channel,
+        "tmin": tmin,
+        "tmax": tmax,
+        "no_monotone": no_monotone,
         "auto_atmosphere": auto_atmosphere,
         "qnh_hpa": qnh_hpa,
         "media_path": os.path.basename(media_path),
@@ -583,5 +616,130 @@ def submit_upload_job(
         use_metadata_time=use_metadata_time,
         auto_atmosphere=auto_atmosphere,
         qnh_hpa=qnh_hpa,
+        win_s=win_s,
+        hop_s=hop_s,
+        fmin=fmin,
+        fmax=fmax,
+        channel=channel,
+        tmin=tmin,
+        tmax=tmax,
+        no_monotone=no_monotone,
     )
+    return job
+
+
+def submit_thunder_job(
+    media_path: str,
+    strikes_path: str,
+    bbox: Bbox,
+    start_iso: str,
+    end_iso: str,
+    tz_name: str = "UTC",
+    grid_m: float = 2000.0,
+    temp_c: Optional[float] = None,
+    ground_elev_m: float = 250.0,
+    allow_dem_download: bool = True,
+    use_purpose: Optional[str] = None,
+    purpose_note: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Run thunder-envelope geolocation against a lightning strike CSV (time,lat,lon)."""
+    params = {
+        "use_purpose": use_purpose,
+        "purpose_note": purpose_note,
+        "media_path": os.path.basename(media_path),
+        "strikes_path": os.path.basename(strikes_path),
+        "bbox": list(bbox),
+        "start_iso": start_iso,
+        "end_iso": end_iso,
+        "timezone": tz_name,
+        "grid_m": grid_m,
+        "temp_c": temp_c,
+        "ground_elev_m": ground_elev_m,
+        "allow_dem_download": allow_dem_download,
+    }
+    job = create_job_record("thunder", params)
+    job_id = job["job_id"]
+    workdir = job["workdir"]
+
+    def _run_thunder():
+        try:
+            _update_job(job_id, status="running", stage="ingesting", progress_pct=15)
+            _append_log(job_id, f"Probing media: {os.path.basename(media_path)}")
+            meta = ingest.probe_media(media_path)
+            if not meta.has_audio:
+                raise PipelineError("Uploaded media has no audio stream.")
+            wav_path = os.path.join(workdir, "normalized.wav")
+            ingest.normalize_to_wav(media_path, wav_path, fs=8000)
+
+            t0 = timeutil.to_iso_z(timeutil.parse_user_time(start_iso, tz_name))
+            t1 = timeutil.to_iso_z(timeutil.parse_user_time(end_iso, tz_name))
+
+            _update_job(job_id, stage="dem_prep", progress_pct=45)
+            dem_info = dem_cache.prepare_elevation(bbox, default_elev_m=ground_elev_m,
+                                                   allow_download=allow_dem_download)
+            _update_job(job_id, dem=dem_info)
+            _append_log(job_id, f"Elevation: {dem_info['mode']} ({dem_info['note']})")
+
+            _update_job(job_id, stage="geolocating", progress_pct=70)
+            _append_log(job_id, f"Running thunder envelope correlation (grid={grid_m:.0f} m)...")
+            out_json = os.path.join(workdir, "thunder.json")
+            elev_args = (
+                ["--dem", *dem_info["dem_paths"]]
+                if dem_info["mode"] == "copernicus_30m"
+                else ["--ground-elev", str(dem_info["ground_elev_m"])]
+            )
+            temp_args = ["--temp-c", str(temp_c)] if temp_c is not None else []
+            _run([
+                sys.executable, config.AFG_CLI_PATH, "thunder",
+                "--audio", wav_path,
+                "--strikes", strikes_path,
+                "--bbox", ",".join(f"{v:.6f}" for v in bbox),
+                "--grid", str(grid_m),
+                "--start", t0,
+                "--end", t1,
+                *elev_args, *temp_args,
+                "--out", out_json,
+            ], "thunder")
+
+            with open(out_json, encoding="utf-8") as fh:
+                tdata = json.load(fh)
+            top = tdata.get("top") or []
+            if not top:
+                raise PipelineError("Thunder mode produced no candidate locations.")
+
+            best = top[0]
+            heat_pts: List[Dict[str, float]] = []
+            grid_csv = os.path.join(workdir, "thunder.grid.csv")
+            if os.path.exists(grid_csv):
+                with open(grid_csv, encoding="utf-8") as fh:
+                    for row in csv.DictReader(fh):
+                        heat_pts.append({
+                            "lat": float(row["lat"]),
+                            "lon": float(row["lon"]),
+                            "score": float(row["cosine"]),
+                        })
+
+            result = {
+                "verdict": f"THUNDER CORRELATION ({tdata.get('n_strikes', 0)} strikes, cosine {best['cosine']:.3f})",
+                "best": {
+                    "lat": best["lat"],
+                    "lon": best["lon"],
+                    "total": best["cosine"],
+                    "rec_start_iso": best.get("rec_start_iso"),
+                },
+                "top": top,
+                "n_nodes": tdata.get("n_nodes"),
+                "n_strikes": tdata.get("n_strikes"),
+                "dem": dem_info,
+                "heatmap_points": heat_pts,
+                "tracks_geojson": {"type": "FeatureCollection", "features": []},
+            }
+            _append_log(job_id, f"Completed thunder: {best['lat']:.5f}, {best['lon']:.5f} (cosine {best['cosine']:.3f})")
+            _update_job(job_id, status="completed", stage="completed", progress_pct=100, result=result)
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc) if isinstance(exc, (PipelineError, ValueError)) else f"{type(exc).__name__}: {exc}"
+            _append_log(job_id, f"Error: {msg}")
+            _update_job(job_id, status="failed", stage="error", progress_pct=100, error=msg)
+
+    _EXECUTOR.submit(_run_thunder)
     return job
