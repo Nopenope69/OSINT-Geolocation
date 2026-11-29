@@ -1,8 +1,8 @@
 """FastAPI server exposing the automated Doppler geolocation pipeline and web UI."""
 import json
 import os
-import re
 import shutil
+import tempfile
 import time
 import uuid
 from typing import Optional, Tuple
@@ -11,23 +11,14 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import config, country_finder, timeutil, worker
+from . import config, country_finder, ingest, timeutil, worker
 
-app = FastAPI(title="Acoustic Fly-over Geolocation API", version="0.2.0")
+app = FastAPI(title="Acoustic Fly-over Geolocation API", version="0.3.0")
 
 if os.path.isdir(config.STATIC_DIR):
     app.mount("/static", StaticFiles(directory=config.STATIC_DIR), name="static")
 
-ADSB_PROVIDERS = ("adsblol", "local")
-ALLOWED_PURPOSES = {
-    "osint_verification": "Public / news media verification (OSINT / fact-checking)",
-    "research": "Academic research, CTF, or teaching",
-    "lawful_investigation": "Investigation with lawful authority or subject consent",
-}
-_DISALLOWED_PURPOSE_RE = re.compile(
-    r"\b(private\s+person|private\s+individual|stalk(?:ing)?|my\s+ex|home\s+address|where\s+(?:does|do)\s+\w+\s+live|streamer)\b",
-    re.IGNORECASE,
-)
+ADSB_PROVIDERS = ("adsblol", "opensky_trino", "local")
 
 
 def _log_audit(entry: dict) -> None:
@@ -83,6 +74,33 @@ def _check_time(value: Optional[str], tz: str, field: str):
         raise HTTPException(status_code=400, detail=f"{field}: {exc}")
 
 
+@app.post("/api/media/inspect")
+async def inspect_media_file(file: UploadFile = File(...)):
+    """Probe an uploaded media file's metadata without starting a job."""
+    suffix = os.path.splitext(file.filename or "")[1] or ".bin"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        shutil.copyfileobj(file.file, tmp)
+        tmp_path = tmp.name
+    try:
+        meta = ingest.probe_media(tmp_path)
+        inferred = timeutil.infer_recording_time(
+            meta.raw_tags, meta.stream_tags, meta.duration_s, filename=file.filename
+        )
+        return {
+            "filename": file.filename,
+            "has_audio": meta.has_audio,
+            "duration_s": round(meta.duration_s, 2),
+            "sample_rate": meta.sample_rate,
+            "channels": meta.channels,
+            "time_info": inferred,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not inspect media: {exc}")
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
 @app.post("/api/jobs/upload")
 async def start_upload_job(
     file: UploadFile = File(...),
@@ -90,19 +108,18 @@ async def start_upload_job(
     bbox: Optional[str] = Form(None, description="lat_min,lat_max,lon_min,lon_max; takes priority over country"),
     start_iso: Optional[str] = Form(None, description="Search window start; optional if the file has a timestamp"),
     end_iso: Optional[str] = Form(None, description="Search window end"),
-    timezone: str = Form("UTC", description="IANA zone for times entered without an offset, e.g. Asia/Kolkata"),
-    adsb_provider: str = Form("adsblol", description="adsblol (automatic download) or local"),
+    timezone: str = Form("Asia/Kolkata", description="IANA zone for times entered without an offset"),
+    adsb_provider: str = Form("adsblol", description="adsblol, opensky_trino, or local"),
     adsb_src: Optional[str] = Form(None, description="Local readsb traces directory or CSV path (provider=local)"),
     rec_start: Optional[str] = Form(None, description="Known recording start time"),
     rec_start_tol: Optional[float] = Form(None),
     use_metadata_time: bool = Form(True, description="Use the file's own timestamp when present"),
+    use_gps_prior: bool = Form(False, description="Use embedded GPS as an optional search-area prior"),
     temp_c: Optional[float] = Form(None),
     ground_elev_m: float = Form(250.0),
     allow_dem_download: bool = Form(True),
-    auto_atmosphere: bool = Form(True, description="Geoid height + QNH/temperature from the nearest METAR"),
+    auto_atmosphere: bool = Form(True, description="Geoid height + radiosonde/gridded/METAR atmosphere"),
     qnh_hpa: Optional[float] = Form(None, description="Override QNH (hPa)"),
-    use_purpose: Optional[str] = Form(None, description="Declared scope of use (osint_verification, research, lawful_investigation)"),
-    purpose_note: Optional[str] = Form(None, description="Optional context for audit log"),
     win_s: float = Form(1.0, description="Spectrogram window (s)"),
     hop_s: float = Form(0.2, description="Spectrogram hop (s)"),
     fmin: float = Form(40.0, description="Minimum frequency (Hz)"),
@@ -113,18 +130,6 @@ async def start_upload_job(
     no_monotone: bool = Form(False, description="Allow rising frequency in ridge trace"),
 ):
     # --- Validate everything before accepting the upload, so bad input fails fast with a 400.
-    purpose_key = (use_purpose or "").strip().lower()
-    if purpose_key not in ALLOWED_PURPOSES:
-        raise HTTPException(
-            status_code=400,
-            detail="Out of scope: declare a valid use_purpose (osint_verification, research, or lawful_investigation). "
-                   "Locating a private individual's home or movements is not permitted.",
-        )
-    if purpose_note and _DISALLOWED_PURPOSE_RE.search(purpose_note):
-        raise HTTPException(
-            status_code=400,
-            detail="Out of scope: locating a private individual's home or movements is not permitted.",
-        )
     try:
         timeutil.get_tz(timezone)
     except ValueError as exc:
@@ -199,8 +204,7 @@ async def start_upload_job(
         use_metadata_time=use_metadata_time,
         auto_atmosphere=auto_atmosphere,
         qnh_hpa=qnh_hpa,
-        use_purpose=purpose_key,
-        purpose_note=(purpose_note or "").strip() or None,
+        use_gps_prior=use_gps_prior,
         win_s=win_s,
         hop_s=hop_s,
         fmin=fmin,
@@ -213,9 +217,9 @@ async def start_upload_job(
     _log_audit({
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "job_id": job["job_id"],
-        "use_purpose": purpose_key,
-        "purpose_note": (purpose_note or "").strip() or None,
+        "mode": "upload",
         "filename": safe_name,
+        "adsb_provider": adsb_provider,
         "country": country,
         "bbox": list(parsed_bbox) if parsed_bbox else None,
     })
@@ -229,22 +233,12 @@ async def start_thunder_job(
     bbox: str = Form(..., description="lat_min,lat_max,lon_min,lon_max"),
     start_iso: str = Form(..., description="Earliest possible recording start"),
     end_iso: str = Form(..., description="Latest possible recording start"),
-    timezone: str = Form("UTC"),
+    timezone: str = Form("Asia/Kolkata"),
     grid_m: float = Form(2000.0),
     temp_c: Optional[float] = Form(None),
     ground_elev_m: float = Form(250.0),
     allow_dem_download: bool = Form(True),
-    use_purpose: Optional[str] = Form(None),
-    purpose_note: Optional[str] = Form(None),
 ):
-    purpose_key = (use_purpose or "").strip().lower()
-    if purpose_key not in ALLOWED_PURPOSES:
-        raise HTTPException(
-            status_code=400,
-            detail="Out of scope: declare a valid use_purpose (osint_verification, research, or lawful_investigation).",
-        )
-    if purpose_note and _DISALLOWED_PURPOSE_RE.search(purpose_note):
-        raise HTTPException(status_code=400, detail="Out of scope: private-individual tracking is not permitted.")
     try:
         timeutil.get_tz(timezone)
     except ValueError as exc:
@@ -277,15 +271,11 @@ async def start_thunder_job(
         temp_c=temp_c,
         ground_elev_m=ground_elev_m,
         allow_dem_download=allow_dem_download,
-        use_purpose=purpose_key,
-        purpose_note=(purpose_note or "").strip() or None,
     )
     _log_audit({
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "job_id": job["job_id"],
         "mode": "thunder",
-        "use_purpose": purpose_key,
-        "purpose_note": (purpose_note or "").strip() or None,
         "filename": os.path.basename(media_dest),
         "bbox": list(parsed_bbox),
     })
@@ -308,7 +298,6 @@ def get_job_report(job_id: str):
         "",
         f"- **Mode:** {job.get('mode')}",
         f"- **Status:** {job.get('status')}",
-        f"- **Declared Purpose:** {(job.get('params') or {}).get('use_purpose') or 'synthetic_demo'}",
         f"- **Verdict:** {res.get('verdict', '-')}",
     ]
     if best:
@@ -321,17 +310,34 @@ def get_job_report(job_id: str):
         tc = best.get("trace_check") or {}
         if tc:
             lines.append(f"- **Trace Consistency:** consistent={tc.get('consistent')}, detail={tc}")
+    conf = res.get("confidence") or {}
+    if conf:
+        lines.append(f"- **Confidence Assessment:** {conf.get('level', '-').upper()} ({conf.get('geometry', '-')}) — {'; '.join(conf.get('reasons') or [])}")
     lines.extend([
         "",
-        "## Environment & Datum",
+        "## Environment, Coverage & Terrain",
         f"- **Elevation / DEM:** {dem.get('mode', '-')} ({dem.get('note', '-')})",
     ])
+    ta = res.get("terrain_analysis") or {}
+    if ta:
+        lines.append(f"- **Terrain Screening:** site_elev={ta.get('site_elev_m')} m, relief={ta.get('relief_m')} m, obstruction={ta.get('obstruction_fraction')}")
+    cov = res.get("coverage") or {}
+    if cov:
+        lines.append(f"- **ADS-B Coverage:** {cov.get('coverage_tier', '-')} ({cov.get('usable_tracks', 0)} usable tracks, max gap {cov.get('max_gap_s')} s)")
     if atmo:
         lines.append(
             f"- **Altitude Datum:** geoid N = {atmo.get('geoid_n_m', 0):+.1f} m, "
             f"QNH = {atmo.get('qnh_used_hpa', 1013.25):.1f} hPa, "
             f"temp = {atmo.get('temp_used_c')} °C"
         )
+        ua = atmo.get("upper_air") or {}
+        if ua:
+            st = ua.get("selected_station") or {}
+            lines.append(
+                f"- **Upper-Air / Radiosonde:** quality={ua.get('profile_quality')}, "
+                f"sources={', '.join(ua.get('sources_used') or [])}, "
+                f"station={st.get('id', 'none')}, c_eff={ua.get('c_eff_ms')} m/s"
+            )
     if ti:
         lines.append(
             f"- **Time Window (UTC):** {ti.get('window_start_iso')} -> {ti.get('window_end_iso')} "

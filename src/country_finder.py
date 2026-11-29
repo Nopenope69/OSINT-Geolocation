@@ -43,10 +43,8 @@ def find_candidate_hotspots(
     e1, e2 = events[0], events[1]
     c1, c2 = e1["constraints"], e2["constraints"]
     d1 = float((e1.get("fit") or {}).get("d") or 0.0)
-    d2 = float((e2.get("fit") or {}).get("d") or 0.0)
-    prop_shift_s = (d2 - d1) / 343.0 if (d1 > 0 and d2 > 0) else 0.0
-    dt_target = float(c2["t_rec"] - c1["t_rec"]) - prop_shift_s
-    dt_tol = float(c1.get("t_tol", 8.0) + c2.get("t_tol", 8.0) + 50.0)
+    dt_target = float(c2["t_rec"] - c1["t_rec"])
+    dt_tol = float(c1.get("t_tol", 8.0) + c2.get("t_tol", 8.0) + 45.0)
 
     fl = Flights(tracks_npz)
     v1_min, v1_max = float(c1["v_min"]), float(c1["v_max"])
@@ -138,7 +136,34 @@ def find_candidate_hotspots(
                                 }
 
     hits = list(best_by_cell.values())
-    hits.sort(key=lambda h: h["dt_err_s"])
+
+    # If 3+ events exist, reward hotspots where additional events also match ΔT and speed
+    extra_events = events[2:]
+    if extra_events and hits:
+        for h in hits:
+            bonus = 0
+            la_c, lo_c, t1_ref = h["center_lat"], h["center_lon"], h["t_unix"]
+            for ex in extra_events:
+                ce = ex["constraints"]
+                d_ex = float((ex.get("fit") or {}).get("d") or 0.0)
+                dt_ex = float(ce["t_rec"] - c1["t_rec"]) - ((d_ex - d1) / 343.0 if (d1 > 0 and d_ex > 0) else 0.0)
+                tol_ex = float(c1.get("t_tol", 8.0) + ce.get("t_tol", 8.0) + 50.0)
+                ve_min, ve_max = float(ce["v_min"]), float(ce["v_max"])
+                for fid in range(fl.nflights):
+                    if fid in (h["fid1"], h["fid2"]):
+                        continue
+                    m = fl.fid == fid
+                    gs = fl.gs[m]
+                    fin = gs[np.isfinite(gs)]
+                    if fin.size == 0 or not (ve_min <= float(np.median(fin)) <= ve_max):
+                        continue
+                    near = (np.abs(fl.lat[m] - la_c) <= pad_deg) & (np.abs(fl.lon[m] - lo_c) <= pad_deg)
+                    if np.any(near) and np.any(np.abs((fl.t[m][near] - t1_ref) - dt_ex) <= tol_ex):
+                        bonus += 1
+                        break
+            h["extra_matches"] = bonus
+
+    hits.sort(key=lambda h: (-h.get("extra_matches", 0), h["dt_err_s"]))
     # Deduplicate overlapping hotspots (>0.4 deg apart)
     clustered: List[Dict] = []
     for h in hits:
@@ -150,4 +175,63 @@ def find_candidate_hotspots(
             if len(clustered) >= max_hotspots:
                 break
 
+    return clustered
+
+
+def find_single_event_hotspots(
+    tracks_npz: str,
+    event: Dict,
+    rec_start_unix: float,
+    rec_start_tol_s: float = 60.0,
+    max_hotspots: int = 5,
+    pad_deg: float = 0.35,
+) -> List[Dict]:
+    """Discover candidate ~70km x 70km corridors for a single flyover when recording clock is known."""
+    cons = event["constraints"]
+    d_est = float((event.get("fit") or {}).get("d") or 0.0)
+    prop_s = d_est / 343.0 if d_est > 0 else 0.0
+    t_cpa_est = float(rec_start_unix) + float(cons["t_rec"]) - prop_s
+    t_tol = float(rec_start_tol_s) + float(cons.get("t_tol", 8.0)) + 20.0
+    v_min, v_max = float(cons["v_min"]), float(cons["v_max"])
+
+    fl = Flights(tracks_npz)
+    best_by_cell: Dict[Tuple[float, float], Dict] = {}
+    for fid in range(fl.nflights):
+        m = fl.fid == fid
+        if not np.any(m):
+            continue
+        gs = fl.gs[m]
+        fin = gs[np.isfinite(gs)]
+        if fin.size == 0 or not (v_min <= float(np.median(fin)) <= v_max):
+            continue
+        ts = fl.t[m]
+        dt_err = np.abs(ts - t_cpa_est)
+        in_win = dt_err <= t_tol
+        if not np.any(in_win):
+            continue
+        idx = int(np.argmin(dt_err))
+        la, lo, err = float(fl.lat[m][idx]), float(fl.lon[m][idx]), float(dt_err[idx])
+        hkey = (round(la, 1), round(lo, 1))
+        prev = best_by_cell.get(hkey)
+        if prev is None or err < prev["dt_err_s"]:
+            best_by_cell[hkey] = {
+                "center_lat": la,
+                "center_lon": lo,
+                "bbox": (la - pad_deg, la + pad_deg, lo - pad_deg, lo + pad_deg),
+                "dt_err_s": err,
+                "fid1": fid,
+                "t_unix": float(ts[idx]),
+                "mode": "single_event_corridor",
+            }
+
+    hits = sorted(best_by_cell.values(), key=lambda h: h["dt_err_s"])
+    clustered: List[Dict] = []
+    for h in hits:
+        if all(
+            math.hypot(h["center_lat"] - c["center_lat"], h["center_lon"] - c["center_lon"]) > 0.4
+            for c in clustered
+        ):
+            clustered.append(h)
+            if len(clustered) >= max_hotspots:
+                break
     return clustered

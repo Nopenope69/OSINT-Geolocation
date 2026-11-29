@@ -12,7 +12,18 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import adsb_cache, adsb_fetch, atmosphere, config, country_finder, dem_cache, ingest, timeutil
+from . import (
+    adsb_cache,
+    adsb_fetch,
+    adsb_providers,
+    atmosphere,
+    config,
+    country_finder,
+    coverage,
+    dem_cache,
+    ingest,
+    timeutil,
+)
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=2)
 _LOCK = threading.Lock()
@@ -153,9 +164,10 @@ def _resolve_times(
     rec_start_tol: Optional[float],
     tz_name: str,
     use_metadata_time: bool,
+    filename: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Decide the ADS-B search window and recording clock from user input and file metadata."""
-    inferred = timeutil.infer_recording_time(meta.raw_tags, meta.stream_tags, meta.duration_s)
+    inferred = timeutil.infer_recording_time(meta.raw_tags, meta.stream_tags, meta.duration_s, filename=filename)
     info: Dict[str, Any] = {"metadata": inferred, "timezone": tz_name}
 
     if inferred.get("found"):
@@ -211,6 +223,8 @@ def _search_and_score(
     temp_c: Optional[float],
     rec_start: Optional[str],
     rec_start_tol: Optional[float],
+    wind_speed_ms: Optional[float] = None,
+    wind_dir_deg: Optional[float] = None,
 ) -> Dict[str, Any]:
     out_dir = os.path.join(workdir, out_subdir) if out_subdir else workdir
     os.makedirs(out_dir, exist_ok=True)
@@ -220,10 +234,15 @@ def _search_and_score(
 
     elev_args = (
         ["--dem", *dem_info["dem_paths"]]
-        if dem_info["mode"] == "copernicus_30m"
+        if dem_info["mode"] in ("copernicus_30m", "fabdem_30m")
         else ["--ground-elev", str(dem_info["ground_elev_m"])]
     )
     temp_args = ["--temp-c", str(temp_c)] if temp_c is not None else []
+    wind_args = (
+        ["--wind-speed", str(wind_speed_ms), "--wind-dir", str(wind_dir_deg)]
+        if (wind_speed_ms is not None and wind_dir_deg is not None and wind_speed_ms > 0)
+        else []
+    )
     clock_args: List[str] = []
     if rec_start:
         clock_args.extend(["--rec-start", rec_start])
@@ -247,7 +266,7 @@ def _search_and_score(
         "--cands", cands_path,
         "--heat-radius", "800",
         "--heat-step", "40",
-        *elev_args, *temp_args, *clock_args,
+        *elev_args, *temp_args, *wind_args, *clock_args,
         "--out", result_path,
     ], "score")
 
@@ -286,6 +305,7 @@ def _run_pipeline(
     use_metadata_time: bool = True,
     auto_atmosphere: bool = True,
     qnh_hpa: Optional[float] = None,
+    use_gps_prior: bool = False,
     win_s: float = 1.0,
     hop_s: float = 0.2,
     fmin: float = 40.0,
@@ -299,7 +319,7 @@ def _run_pipeline(
     workdir = _JOBS[job_id]["workdir"]
     try:
         # Stage 1: Ingestion
-        _update_job(job_id, status="running", stage="ingesting", progress_pct=10)
+        _update_job(job_id, status="running", stage="ingesting", progress_pct=8)
         _append_log(job_id, f"Probing media with ffprobe: {os.path.basename(media_path)}")
         meta = ingest.probe_media(media_path)
         if not meta.has_audio:
@@ -314,13 +334,21 @@ def _run_pipeline(
         })
         _append_log(job_id, f"Audio normalized ({meta.duration_s:.1f}s @ 8000 Hz mono).")
 
+        # Stage 2: Metadata & Timestamp Analysis
+        _update_job(job_id, stage="metadata_analysis", progress_pct=16)
         time_info = _resolve_times(job_id, meta, start_iso, end_iso, rec_start, rec_start_tol, tz_name,
-                                   use_metadata_time)
+                                   use_metadata_time, filename=os.path.basename(media_path))
         _update_job(job_id, time_info=time_info)
         win0, win1 = time_info["window_start_iso"], time_info["window_end_iso"]
         clock_iso, clock_tol = time_info["rec_start_iso"], time_info["rec_start_tol_s"]
         _append_log(job_id, f"ADS-B window {win0} .. {win1} ({time_info['window_source']})"
                             + (f"; recording clock {clock_iso} ±{clock_tol or 60:.0f} s" if clock_iso else ""))
+
+        gps_prior = (time_info.get("metadata") or {}).get("gps_prior")
+        if bbox is None and use_gps_prior and gps_prior:
+            pad = 0.35
+            bbox = (gps_prior["lat"] - pad, gps_prior["lat"] + pad, gps_prior["lon"] - pad, gps_prior["lon"] + pad)
+            _append_log(job_id, f"Using unverified embedded GPS ({gps_prior['lat']:.4f}, {gps_prior['lon']:.4f}) as search-area prior.")
 
         # Stage 2: Gatekeeper
         _update_job(job_id, stage="gatekeeper", progress_pct=25)
@@ -358,63 +386,75 @@ def _run_pipeline(
         _append_log(job_id, gk["reason"])
 
         n_events = len(gk["event_paths"])
-        if bbox is None and n_events < 2:
-            raise PipelineError(
-                "Only one usable flyover was found. A country-wide search needs two (their time gap locks the "
-                "area). Pick 'Custom BBox' with a rough area, and give the recording start time if you know it."
-            )
-        if n_events < 2 and not clock_iso:
+        single_event_mode = n_events < 2
+        if single_event_mode and not clock_iso:
             raise PipelineError("Only one usable flyover was found. Single-flyover mode needs the recording "
                                 "start time: enter it, or upload a file that still has its timestamp.")
 
-        # Stage 3: ADS-B fetch + cache
-        _update_job(job_id, stage="adsb_fetch", progress_pct=40)
+        # Stage 4: ADS-B Retrieval
+        _update_job(job_id, stage="adsb_fetch", progress_pct=38)
         ingest_bbox = bbox if bbox is not None else country_finder.get_country_bbox(country or "india")
-        if adsb_provider == "adsblol":
-            _append_log(job_id, "Fetching ADS-B traces from the adsb.lol open archive...")
-            srcs = adsb_fetch.fetch_window(
-                timeutil.parse_user_time(win0), timeutil.parse_user_time(win1), ingest_bbox,
-                progress=lambda m: _append_log(job_id, m),
-            )
-        else:
-            if not adsb_src:
-                raise PipelineError("No ADS-B source given.")
-            srcs = [adsb_src]
+        _append_log(job_id, f"Retrieving ADS-B traces via provider '{adsb_provider}'...")
+        prov_info = adsb_providers.fetch_sources(
+            adsb_provider,
+            timeutil.parse_user_time(win0),
+            timeutil.parse_user_time(win1),
+            ingest_bbox,
+            local_src=adsb_src,
+            progress=lambda m: _append_log(job_id, m),
+        )
+        srcs = prov_info["sources"]
+        for w in prov_info.get("warnings") or []:
+            _append_log(job_id, f"ADS-B: {w}")
+
+        # Stage 5: Multi-source Track Reconstruction
         if bbox is None:
-            _append_log(job_id, "Building country-wide track cache for the hotspot scan...")
+            _update_job(job_id, stage="track_reconstruction", progress_pct=48)
+            _append_log(job_id, "Reconstructing country-wide aircraft tracks...")
             adsb_info = adsb_cache.get_or_ingest_tracks(srcs, win0, win1, ingest_bbox)
             adsb_info["provider"] = adsb_provider
-            _update_job(job_id, adsb=adsb_info, progress_pct=55)
+            adsb_info["provenance"] = prov_info.get("provenance")
+            _update_job(job_id, adsb=adsb_info)
             _append_log(job_id, f"Tracks ready (cache_hit={adsb_info['cache_hit']}, format={adsb_info['format']}).")
 
-        # Candidate areas: the user's bbox, or up to 3 country-wide ΔT hotspots
+        # Stage 6: Candidate Geographic Discovery
+        _update_job(job_id, stage="hotspot_discovery", progress_pct=56)
         if bbox is not None:
             areas = [("", bbox, None)]
         else:
-            _append_log(job_id, f"Scanning '{country}' for ΔT flyover intersections...")
             loaded_events = []
             for ep in gk["event_paths"]:
                 with open(ep, encoding="utf-8") as efh:
                     loaded_events.append(json.load(efh))
-            hotspots = country_finder.find_candidate_hotspots(adsb_info["tracks_path"], loaded_events, max_hotspots=5)
+            if not single_event_mode:
+                _append_log(job_id, f"Scanning '{country}' for multi-flyover ΔT intersections...")
+                hotspots = country_finder.find_candidate_hotspots(adsb_info["tracks_path"], loaded_events, max_hotspots=5)
+            else:
+                _append_log(job_id, f"Scanning '{country}' for single-flyover corridors aligned with recording clock...")
+                clock_unix = timeutil.parse_user_time(clock_iso).timestamp()
+                hotspots = country_finder.find_single_event_hotspots(
+                    adsb_info["tracks_path"], loaded_events[0], clock_unix, clock_tol or 60.0, max_hotspots=5
+                )
             if not hotspots:
                 raise PipelineError(
-                    f"No matching 2-flyover ΔT intersections found across '{country}' in {win0}..{win1}. "
+                    f"No matching flyover candidates found across '{country}' in {win0}..{win1}. "
                     "The aircraft may be missing from ADS-B coverage, or the time window is off."
                 )
-            _append_log(job_id, f"Found {len(hotspots)} hotspot(s): " + "; ".join(
-                f"{h['center_lat']:.3f},{h['center_lon']:.3f} (ΔT err {h['dt_err_s']:.1f}s)" for h in hotspots))
+            _append_log(job_id, f"Found {len(hotspots)} candidate region(s): " + "; ".join(
+                f"{h['center_lat']:.3f},{h['center_lon']:.3f} (err {h['dt_err_s']:.1f}s)" for h in hotspots))
             areas = [(f"hs{i + 1}", h["bbox"], h.get("t_unix")) for i, h in enumerate(hotspots)]
 
-        # Stages 4-5 per area: elevation, search, emission-time scoring
+        # Stages 7-10 per candidate region: atmosphere, radiosonde, terrain, search & score
         results: List[Dict[str, Any]] = []
         failures: List[str] = []
+        t0_unix = timeutil.parse_user_time(win0).timestamp()
+        t1_unix = timeutil.parse_user_time(win1).timestamp()
         for i, (sub, area, area_t) in enumerate(areas):
             label = sub or "search area"
-            pct = 60 + int(35 * i / len(areas))
-            _update_job(job_id, stage="geolocating", progress_pct=pct)
+            base_pct = 60 + int(30 * i / len(areas))
 
-            # Altitude datum for this area: geoid height + QNH (and temperature) from the nearest METAR
+            # Candidate-specific atmospheric & radiosonde retrieval
+            _update_job(job_id, stage="atmospheric_retrieval", progress_pct=base_pct)
             lat_c, lon_c = 0.5 * (area[0] + area[1]), 0.5 * (area[2] + area[3])
             if clock_iso:
                 t_ref = timeutil.parse_user_time(clock_iso) + dt.timedelta(seconds=meta.duration_s / 2)
@@ -423,59 +463,87 @@ def _run_pipeline(
             else:
                 t_ref = timeutil.parse_user_time(win0) + (timeutil.parse_user_time(win1)
                                                           - timeutil.parse_user_time(win0)) / 2
+            _update_job(job_id, stage="radiosonde_selection", progress_pct=min(88, base_pct + 4))
             if auto_atmosphere:
-                cond = atmosphere.local_conditions(lat_c, lon_c, t_ref)
+                cond = atmosphere.local_conditions(lat_c, lon_c, t_ref, include_upper_air=True)
             else:
-                cond = {"geoid_n_m": 0.0, "qnh_hpa": None, "temp_c": None, "metar": None,
+                cond = {"geoid_n_m": 0.0, "qnh_hpa": None, "temp_c": None, "metar": None, "upper_air": None,
                         "notes": ["altitude corrections off (geoid N = 0, QNH 1013.25 hPa)"]}
+            ua = cond.get("upper_air") or {}
             area_qnh = qnh_hpa if qnh_hpa is not None else cond["qnh_hpa"]
-            area_temp = temp_c if temp_c is not None else cond["temp_c"]
+            area_temp = temp_c if temp_c is not None else (ua.get("effective_temp_c") if ua else cond["temp_c"])
             m = cond.get("metar") or {}
-            _append_log(job_id, f"[{label}] altitude datum: geoid N {cond['geoid_n_m']:+.1f} m, QNH "
+            st = ua.get("selected_station") or {}
+            _append_log(job_id, f"[{label}] datum: geoid N {cond['geoid_n_m']:+.1f} m, QNH "
                                 + (f"{area_qnh:.1f} hPa" if area_qnh else "1013.25 hPa (standard)")
-                                + (" (you entered it)" if qnh_hpa is not None else
-                                   f" from {m['icao']} {m['valid']} ({m['dist_km']:.0f} km)" if m else "")
-                                + (f", ground temp {area_temp:.1f} °C" if area_temp is not None else ""))
+                                + (" (manual)" if qnh_hpa is not None else
+                                   f" from {m['icao']} ({m['dist_km']:.0f} km)" if m else "")
+                                + (f", radiosonde {st['id']} ({st['dist_km']:.0f} km)" if st else "")
+                                + (f", c_eff={ua['c_eff_ms']:.1f} m/s ({ua.get('profile_quality')})" if ua else ""))
             for note in cond.get("notes", []):
                 _append_log(job_id, f"[{label}] {note}")
 
             area_tracks = adsb_cache.get_or_ingest_tracks(srcs, win0, win1, area, qnh_hpa=area_qnh,
                                                           geoid_n=cond["geoid_n_m"])
             if bbox is not None:
-                adsb_info = {**area_tracks, "provider": adsb_provider}
+                adsb_info = {**area_tracks, "provider": adsb_provider, "provenance": prov_info.get("provenance")}
                 _update_job(job_id, adsb=adsb_info)
                 _append_log(job_id, f"Tracks ready (cache_hit={area_tracks['cache_hit']}, "
                                     f"format={area_tracks['format']}).")
+
+            area_cov = coverage.assess_region_coverage(area_tracks["tracks_path"], area, t0_unix, t1_unix)
+
+            _update_job(job_id, stage="terrain_analysis", progress_pct=min(90, base_pct + 8))
             dem_info = dem_cache.prepare_elevation(area, default_elev_m=ground_elev_m,
                                                    allow_download=allow_dem_download)
             _append_log(job_id, f"[{label}] elevation: {dem_info['mode']} ({dem_info['note']})")
+
+            _update_job(job_id, stage="geolocating", progress_pct=min(93, base_pct + 12))
             _append_log(job_id, f"[{label}] running 200 m search funnel and emission-time scoring...")
             try:
-                res = _search_and_score(workdir, sub, area_tracks["tracks_path"], gk, area, meta.duration_s,
-                                        dem_info, area_temp, clock_iso, clock_tol)
+                res = _search_and_score(
+                    workdir, sub, area_tracks["tracks_path"], gk, area, meta.duration_s,
+                    dem_info, area_temp, clock_iso, clock_tol,
+                    wind_speed_ms=ua.get("wind_speed_ms"), wind_dir_deg=ua.get("wind_dir_deg"),
+                )
             except PipelineError as exc:
                 failures.append(f"{label}: {exc}")
                 _append_log(job_id, f"[{label}] no result: {exc}")
                 continue
+            b = res["best"]
+            matched = [f for f in (b.get("flight1"), b.get("flight2")) if f]
+            terrain_screen = dem_cache.analyze_terrain(dem_info, b["lat"], b["lon"], area_tracks["tracks_path"], matched)
             res["dem"] = dem_info
+            res["terrain_analysis"] = terrain_screen
+            res["coverage"] = area_cov
             res["area_label"] = label
             res["atmosphere"] = {**cond, "qnh_used_hpa": area_qnh or 1013.25, "temp_used_c": area_temp}
             res["tracks_path"] = area_tracks["tracks_path"]
-            b = res["best"]
             _append_log(job_id, f"[{label}] best {b['lat']:.5f},{b['lon']:.5f} score {b.get('total', 0):.3f} "
-                                f"| {res.get('verdict')}")
+                                f"| coverage={area_cov['coverage_tier']} ({area_cov['usable_tracks']} tracks) | {res.get('verdict')}")
             results.append(res)
 
         if not results:
             raise PipelineError("Search found no consistent location. " + " | ".join(failures))
 
+        # Stage 11: Final Verification & Confidence Assessment
+        _update_job(job_id, stage="verifying", progress_pct=96)
         results.sort(key=_result_rank, reverse=True)
         result = results[0]
         result["alternatives"] = [
             {"area": r["area_label"], "lat": r["best"]["lat"], "lon": r["best"]["lon"],
-             "score": r["best"].get("total"), "verdict": r.get("verdict")}
+             "score": r["best"].get("total"), "verdict": r.get("verdict"),
+             "coverage_tier": (r.get("coverage") or {}).get("coverage_tier")}
             for r in results[1:]
         ]
+        result["confidence"] = coverage.assess_confidence(
+            result,
+            result.get("coverage") or {},
+            (result.get("atmosphere") or {}).get("upper_air"),
+            result.get("terrain_analysis"),
+            n_events,
+            single_event_mode=single_event_mode,
+        )
         _update_job(job_id, dem=result["dem"])
 
         best = result["best"]
@@ -557,8 +625,7 @@ def submit_upload_job(
     use_metadata_time: bool = True,
     auto_atmosphere: bool = True,
     qnh_hpa: Optional[float] = None,
-    use_purpose: Optional[str] = None,
-    purpose_note: Optional[str] = None,
+    use_gps_prior: bool = False,
     win_s: float = 1.0,
     hop_s: float = 0.2,
     fmin: float = 40.0,
@@ -569,8 +636,7 @@ def submit_upload_job(
     no_monotone: bool = False,
 ) -> Dict[str, Any]:
     params = {
-        "use_purpose": use_purpose,
-        "purpose_note": purpose_note,
+        "use_gps_prior": use_gps_prior,
         "win_s": win_s,
         "hop_s": hop_s,
         "fmin": fmin,
@@ -616,6 +682,7 @@ def submit_upload_job(
         use_metadata_time=use_metadata_time,
         auto_atmosphere=auto_atmosphere,
         qnh_hpa=qnh_hpa,
+        use_gps_prior=use_gps_prior,
         win_s=win_s,
         hop_s=hop_s,
         fmin=fmin,
@@ -639,13 +706,9 @@ def submit_thunder_job(
     temp_c: Optional[float] = None,
     ground_elev_m: float = 250.0,
     allow_dem_download: bool = True,
-    use_purpose: Optional[str] = None,
-    purpose_note: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run thunder-envelope geolocation against a lightning strike CSV (time,lat,lon)."""
     params = {
-        "use_purpose": use_purpose,
-        "purpose_note": purpose_note,
         "media_path": os.path.basename(media_path),
         "strikes_path": os.path.basename(strikes_path),
         "bbox": list(bbox),

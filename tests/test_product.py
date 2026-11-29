@@ -98,8 +98,7 @@ def test_probe_reads_real_container_timestamp(tmp_path):
 def _post(client, **data):
     files = {"file": ("a.wav", b"RIFF0000", "audio/wav")}
     base = {"adsb_provider": "local", "adsb_src": "/", "country": "india",
-            "start_iso": "2026-09-08T10:00", "end_iso": "2026-09-08T12:00", "timezone": "Asia/Kolkata",
-            "use_purpose": "osint_verification"}
+            "start_iso": "2026-09-08T10:00", "end_iso": "2026-09-08T12:00", "timezone": "Asia/Kolkata"}
     base.update(data)
     base = {k: v for k, v in base.items() if v is not None}
     return client.post("/api/jobs/upload", files=files, data=base)
@@ -109,7 +108,7 @@ def _post(client, **data):
     ({"bbox": "1,2,abc,4", "country": None}, "numbers"),
     ({"bbox": "1,2", "country": None}, "lat_min"),
     ({"bbox": "10,5,70,80", "country": None}, "range"),
-    ({"country": None}, "country or"),
+    ({"country": ""}, "country or"),
     ({"country": "atlantis"}, "Unsupported"),
     ({"start_iso": "x"}, "start time"),
     ({"end_iso": None}, "both"),
@@ -119,9 +118,6 @@ def _post(client, **data):
     ({"adsb_src": "/definitely/not/here"}, "not found"),
     ({"adsb_provider": "carrier-pigeon"}, "adsb_provider"),
     ({"start_iso": None, "end_iso": None, "use_metadata_time": "false"}, "search window"),
-    ({"use_purpose": None}, "out of scope"),
-    ({"use_purpose": "stalking"}, "out of scope"),
-    ({"purpose_note": "where does this streamer live"}, "out of scope"),
     ({"win_s": "10.0"}, "win_s"),
     ({"fmin": "500", "fmax": "200"}, "fmin/fmax"),
     ({"channel": "center"}, "channel"),
@@ -211,7 +207,7 @@ def test_short_clip_gatekeeper_graceful(tmp_path):
 def test_audit_log_and_report_endpoint():
     from src import config
     client = TestClient(app)
-    r = _post(client, purpose_note="OSINT test clip")
+    r = _post(client)
     assert r.status_code == 200
     job_id = r.json()["job_id"]
     assert os.path.exists(config.AUDIT_LOG_PATH)
@@ -219,3 +215,4 @@ def test_audit_log_and_report_endpoint():
     assert rep.status_code == 200
     assert f"Acoustic Geolocation Report ({job_id})" in rep.text
     assert "Verification Checklist" in rep.text
+    assert "Declared Purpose" not in rep.text

@@ -149,13 +149,13 @@ def effective_delta_max(events, delta_max=4.0, cap=30.0):
 
 def score_candidates(cand, R, spec, events, dem, c=343.0, mic_height=2.0, top_pairs=40, nodes_per_pair=4,
                      sub_m=100.0, sub_n=1, traces=None, harmonics=(1, 2), lock_mode="joint", half_w=60.0,
-                     delta_max=4.0, f_rel=0.006, clock=None, min_step_m=25.0, max_iter=8, info=None):
+                     delta_max=4.0, f_rel=0.006, clock=None, min_step_m=25.0, max_iter=8, info=None, wind_ecef=None):
     """clock=(rec_start_utc, tol_s) restricts the time shift to the known recording clock.
     The time shift spans +-max(delta_max, event 1's t_tol), the same CPA-time
     tolerance the funnel used.  Each kept node is refined by a shrinking 3x3
     hill-climb (sub_m -> min_step_m).  info: optional dict filled with counts
     (unique candidates, scored, and why the others were not)."""
-    model = CurveModel(R, c)
+    model = CurveModel(R, c, wind_ecef=wind_ecef)
     nev = len(events)
     dm = effective_delta_max(events, delta_max)
     if dm > delta_max:
@@ -252,7 +252,7 @@ def score_candidates(cand, R, spec, events, dem, c=343.0, mic_height=2.0, top_pa
 
 
 def trace_check(R, hyps, events, traces, fits, c=343.0, mic_height=2.0, half_w=60.0, f_rel=0.006,
-                ratio_max=4.0, slack_hz=1.0):
+                ratio_max=4.0, slack_hz=1.0, wind_ecef=None):
     """Does each hypothesis' model curve reproduce the traced points?  Adds
     hyp["trace_check"] and hyp["scale_at_bound"] in place.
 
@@ -270,7 +270,7 @@ def trace_check(R, hyps, events, traces, fits, c=343.0, mic_height=2.0, half_w=6
     the brightness score still ranks them below the true site.  One event alone
     is weaker: other aircraft with a similar speed and distance reproduce the
     curve too."""
-    model = CurveModel(R, c)
+    model = CurveModel(R, c, wind_ecef=wind_ecef)
     nev = len(events)
     for r in hyps:
         fids = [r["fid1"]] + ([r["fid2"]] if nev > 1 else [])
@@ -401,11 +401,11 @@ def ambiguity(ranked, frac=0.9, min_sep_m=500.0):
 
 
 def heatmap(R, spec, events, dem, best, c=343.0, mic_height=2.0, radius_m=1500.0, step_m=30.0, traces=None,
-            harmonics=(1, 2), lock_mode="joint", half_w=60.0, delta_max=4.0, f_rel=0.006, clock=None):
+            harmonics=(1, 2), lock_mode="joint", half_w=60.0, delta_max=4.0, f_rel=0.006, clock=None, wind_ecef=None):
     """Dense local score map around the best candidate for its flight pair, with
     the same time-shift range and recording clock as `score_candidates`.
     Returns lat, lon grids and total / per-event score grids."""
-    model = CurveModel(R, c)
+    model = CurveModel(R, c, wind_ecef=wind_ecef)
     cfg = make_cfg(True, half_w, effective_delta_max(events, delta_max), f_rel, harmonics, lock_mode)
     cfg["clock"] = clock
     cfg["scales"] = 1 + np.linspace(-f_rel, f_rel, 13)
@@ -428,9 +428,9 @@ def heatmap(R, spec, events, dem, best, c=343.0, mic_height=2.0, radius_m=1500.0
     return la.reshape(shp), lo.reshape(shp), tot.reshape(shp), per.reshape((nev,) + shp), E, N
 
 
-def model_overlay(R, best, events, dem, c=343.0, mic_height=2.0, half_w=90.0):
+def model_overlay(R, best, events, dem, c=343.0, mic_height=2.0, half_w=90.0, wind_ecef=None):
     """Modelled curves (recording time, Hz) for plotting over the spectrogram."""
-    model = CurveModel(R, c)
+    model = CurveModel(R, c, wind_ecef=wind_ecef)
     obs = geodetic_to_ecef(best["lat"], best["lon"], best["elev"] + mic_height)
     out = []
     fids = [best["fid1"]] + ([best["fid2"]] if len(events) > 1 else [])

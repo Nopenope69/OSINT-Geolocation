@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from . import config
+from . import config, radiosonde
 
 GEOID_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "egm96-5.npz")
 AIRPORTS_URL = "https://raw.githubusercontent.com/davidmegginson/ourairports-data/main/airports.csv"
@@ -179,28 +179,43 @@ def pick_observation(rows: List[Dict[str, Any]], airports: List[Dict[str, Any]],
     return best[1] if best else None
 
 
-def local_conditions(lat: float, lon: float, t: dt.datetime) -> Dict[str, Any]:
-    """Geoid height plus the nearest METAR's QNH and temperature around time t (UTC)."""
-    out: Dict[str, Any] = {"lat": lat, "lon": lon, "time_iso": t.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                           "geoid_n_m": round(geoid_undulation(lat, lon), 2), "qnh_hpa": None, "temp_c": None,
-                           "metar": None, "notes": []}
+def local_conditions(
+    lat: float,
+    lon: float,
+    t: dt.datetime,
+    include_upper_air: bool = True,
+) -> Dict[str, Any]:
+    """Geoid height, nearest METAR QNH/temp, and vertical radiosonde/gridded atmospheric profile."""
+    out: Dict[str, Any] = {
+        "lat": lat, "lon": lon, "time_iso": t.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "geoid_n_m": round(geoid_undulation(lat, lon), 2),
+        "qnh_hpa": None, "temp_c": None, "metar": None, "upper_air": None, "notes": [],
+    }
     try:
         airports = nearest_airports(lat, lon)
         if not airports:
             out["notes"].append("no airport with weather reports within 200 km; QNH left at 1013.25 hPa")
-            return out
-        ids = [sid for a in airports for sid in _iem_ids(a["icao"])]
-        obs = pick_observation(fetch_metar(ids, t), airports, t)
-        if obs is None:
-            out["notes"].append("no METAR within 90 min at the nearest airports ("
-                                + ", ".join(a["icao"] for a in airports[:4]) + "); QNH left at 1013.25 hPa")
-            return out
-        out.update(qnh_hpa=round(obs["qnh_hpa"], 1),
-                   temp_c=round(obs["temp_c"], 1) if obs["temp_c"] is not None else None,
-                   metar={k: (v.strftime("%Y-%m-%dT%H:%MZ") if isinstance(v, dt.datetime) else v)
-                          for k, v in obs.items()})
-        if obs["dist_km"] > 80:
-            out["notes"].append(f"nearest METAR is {obs['dist_km']:.0f} km away; QNH may differ by a few hPa")
+        else:
+            ids = [sid for a in airports for sid in _iem_ids(a["icao"])]
+            obs = pick_observation(fetch_metar(ids, t), airports, t)
+            if obs is None:
+                out["notes"].append("no METAR within 90 min at the nearest airports ("
+                                    + ", ".join(a["icao"] for a in airports[:4]) + "); QNH left at 1013.25 hPa")
+            else:
+                out.update(qnh_hpa=round(obs["qnh_hpa"], 1),
+                           temp_c=round(obs["temp_c"], 1) if obs["temp_c"] is not None else None,
+                           metar={k: (v.strftime("%Y-%m-%dT%H:%MZ") if isinstance(v, dt.datetime) else v)
+                                  for k, v in obs.items()})
+                if obs["dist_km"] > 80:
+                    out["notes"].append(f"nearest METAR is {obs['dist_km']:.0f} km away; QNH may differ by a few hPa")
     except Exception as exc:  # noqa: BLE001 - weather is a refinement, never a reason to fail the job
         out["notes"].append(f"METAR lookup failed ({type(exc).__name__}: {exc}); QNH left at 1013.25 hPa")
+
+    if include_upper_air:
+        try:
+            ua = radiosonde.build_vertical_profile(lat, lon, t, ground_temp_c=out["temp_c"])
+            out["upper_air"] = ua
+            out["notes"].extend(ua.get("notes") or [])
+        except Exception as exc:  # noqa: BLE001
+            out["notes"].append(f"upper-air profile failed ({type(exc).__name__})")
     return out

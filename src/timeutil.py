@@ -84,26 +84,56 @@ def _collect_tags(raw_tags: Dict[str, Any], stream_tags: List[Dict[str, Any]]) -
     return out
 
 
+def parse_iso6709(value: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Parse ISO 6709 location string (e.g. '+28.6139+077.2090+215.000/') into lat/lon/alt_m."""
+    if not value:
+        return None
+    m = re.match(r"^\s*([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)?", str(value))
+    if not m:
+        return None
+    lat, lon = float(m.group(1)), float(m.group(2))
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return None
+    alt_m = float(m.group(3)) if m.group(3) else None
+    return {"lat": round(lat, 6), "lon": round(lon, 6), "alt_m": alt_m, "raw": str(value).strip()}
+
+
 def infer_recording_time(
     raw_tags: Dict[str, Any],
     stream_tags: List[Dict[str, Any]],
     duration_s: float,
     now: Optional[dt.datetime] = None,
+    filename: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Guess the UTC start of a recording from container metadata.
+    """Guess the UTC start of a recording from container metadata and assess reliability.
 
-    Returns {found, rec_start_iso, rec_start_tol_s, window_start_iso, window_end_iso, source, warnings, location}.
-    Phones disagree on whether creation_time is the start or the end of a clip, so unless the tag is known
-    to mark the start, the estimate is centred between the two readings with a tolerance covering both.
+    Returns {found, reliability, needs_user_time, reencoded, stripped_app, rec_start_iso,
+    rec_start_tol_s, window_start_iso, window_end_iso, source, warnings, location, gps_prior}.
     """
     now = now or dt.datetime.now(UTC)
     tags = _collect_tags(raw_tags, stream_tags)
     warnings: List[str] = []
     location = tags.get("com.apple.quicktime.location.iso6709") or tags.get("location")
+    gps_prior = parse_iso6709(location)
 
-    encoder = tags.get("encoder", "") + " " + tags.get("com.apple.quicktime.software", "")
-    if "lavf" in encoder.lower():
-        warnings.append("file was re-encoded by ffmpeg/Lavf; its timestamp may be the re-encode time")
+    encoder = (tags.get("encoder", "") + " " + tags.get("com.apple.quicktime.software", "")).strip()
+    enc_low = encoder.lower()
+    fname_low = (filename or "").lower()
+    reencoded = any(tok in enc_low for tok in ("lavf", "handbrake", "libx264", "libx265", "whatsapp", "telegram"))
+    stripped_app = None
+    if "whatsapp" in fname_low or "wa0" in fname_low or "whatsapp" in enc_low:
+        stripped_app = "WhatsApp"
+        reencoded = True
+    elif "telegram" in fname_low or "telegram" in enc_low:
+        stripped_app = "Telegram"
+        reencoded = True
+
+    if stripped_app:
+        warnings.append(f"file appears re-encoded/shared via {stripped_app}; original recording time and GPS are likely stripped")
+    elif "lavf" in enc_low:
+        warnings.append("file was re-encoded by ffmpeg/Lavf; its timestamp may be the export/re-encode time")
+    elif reencoded:
+        warnings.append(f"file was re-encoded ({encoder}); embedded timestamp may reflect export time")
 
     for key, meaning in _TIME_TAGS:
         val = tags.get(key)
@@ -116,7 +146,6 @@ def infer_recording_time(
         except ValueError:
             continue
         if t.tzinfo is None:
-            # BWF origination and bare dates are local wall-clock time with no zone: unusable as UTC
             warnings.append(f"'{key}' has no timezone; ignored")
             continue
         t = t.astimezone(UTC)
@@ -125,9 +154,16 @@ def infer_recording_time(
             continue
 
         dur = max(float(duration_s or 0.0), 0.0)
-        if meaning == "start":
+        if reencoded:
+            reliability = "low"
+            start = t - dt.timedelta(seconds=dur / 2.0)
+            tol = dur / 2.0 + 300.0
+            warnings.append("timestamp reliability is low due to re-encoding; verify or enter the true recording window")
+        elif meaning == "start":
+            reliability = "high"
             start, tol = t, 120.0
         else:
+            reliability = "medium"
             start = t - dt.timedelta(seconds=dur / 2.0)
             tol = dur / 2.0 + 120.0
             warnings.append(f"'{key}' may mark the start or the end of the clip; tolerance ±{tol:.0f} s covers both")
@@ -135,6 +171,10 @@ def infer_recording_time(
         win_end = start + dt.timedelta(seconds=dur + tol + 3600)
         return {
             "found": True,
+            "reliability": reliability,
+            "needs_user_time": reliability == "low",
+            "reencoded": reencoded,
+            "stripped_app": stripped_app,
             "source": key,
             "raw_value": val,
             "rec_start_iso": to_iso_z(start),
@@ -143,6 +183,16 @@ def infer_recording_time(
             "window_end_iso": to_iso_z(win_end),
             "warnings": warnings,
             "location": location,
+            "gps_prior": gps_prior,
         }
 
-    return {"found": False, "warnings": warnings or ["no usable timestamp in file metadata"], "location": location}
+    return {
+        "found": False,
+        "reliability": "none",
+        "needs_user_time": True,
+        "reencoded": reencoded,
+        "stripped_app": stripped_app,
+        "warnings": warnings or ["no usable timestamp in file metadata"],
+        "location": location,
+        "gps_prior": gps_prior,
+    }

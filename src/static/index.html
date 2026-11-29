@@ -8,277 +8,157 @@
   <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
   <style>
     :root {
-      --bg: #0b1018;
-      --panel: #121924;
-      --border: #223044;
-      --text: #e6edf5;
-      --muted: #8fa3bc;
-      --accent: #38bdf8;
-      --green: #34d399;
-      --amber: #fbbf24;
-      --red: #f87171;
+      --bg: #0b1018; --panel: #121924; --border: #223044;
+      --text: #e6edf5; --muted: #8fa3bc; --accent: #38bdf8;
+      --green: #34d399; --amber: #fbbf24; --red: #f87171;
     }
     * { box-sizing: border-box; }
     body {
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      display: grid;
-      grid-template-columns: 380px 1fr;
-      height: 100vh;
-      overflow: hidden;
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg); color: var(--text);
+      display: grid; grid-template-columns: 390px 1fr; height: 100vh; overflow: hidden;
     }
     aside {
-      background: var(--panel);
-      border-right: 1px solid var(--border);
-      padding: 18px;
-      overflow-y: auto;
-      display: flex;
-      flex-direction: column;
-      gap: 16px;
+      background: var(--panel); border-right: 1px solid var(--border);
+      padding: 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;
     }
     h1 { font-size: 18px; margin: 0; letter-spacing: -0.02em; }
     .subtitle { font-size: 12px; color: var(--muted); margin-top: 4px; }
     .card {
-      background: rgba(255,255,255,0.02);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 14px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
+      background: rgba(255,255,255,0.02); border: 1px solid var(--border);
+      border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px;
     }
     .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0; }
     label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px; }
     input, select, button {
-      width: 100%;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: #0d141f;
-      color: var(--text);
-      padding: 8px 10px;
-      font-size: 13px;
+      width: 100%; border-radius: 8px; border: 1px solid var(--border);
+      background: #0d141f; color: var(--text); padding: 8px 10px; font-size: 13px;
     }
-    button {
-      background: #0284c7;
-      border-color: #0369a1;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background 0.15s;
-    }
+    button { background: #0284c7; border-color: #0369a1; font-weight: 600; cursor: pointer; transition: background 0.15s; }
     button:hover { background: #0369a1; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
     .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-    .progress-bar {
-      height: 6px;
-      background: #0d141f;
-      border-radius: 999px;
-      overflow: hidden;
-      border: 1px solid var(--border);
-    }
-    .progress-fill {
-      height: 100%;
-      width: 0%;
-      background: var(--accent);
-      transition: width 0.3s ease;
-    }
+    .row.wide-left { grid-template-columns: 1fr 84px; }
+    .row > div { min-width: 0; }
+    .progress-bar { height: 6px; background: #0d141f; border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+    .progress-fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.3s ease; }
     .stage-pill {
-      display: inline-block;
-      font-size: 11px;
-      padding: 3px 8px;
-      border-radius: 999px;
-      background: rgba(56,189,248,0.12);
-      color: var(--accent);
-      border: 1px solid rgba(56,189,248,0.3);
-      font-weight: 600;
+      display: inline-block; font-size: 11px; padding: 3px 8px; border-radius: 999px;
+      background: rgba(56,189,248,0.12); color: var(--accent); border: 1px solid rgba(56,189,248,0.3); font-weight: 600;
     }
     .logs {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 11px;
-      background: #090d14;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 8px;
-      max-height: 160px;
-      overflow-y: auto;
-      color: #b8c7d9;
-      white-space: pre-wrap;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+      background: #090d14; border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px; max-height: 170px; overflow-y: auto; color: #b8c7d9; white-space: pre-wrap;
     }
-    main {
-      display: grid;
-      grid-template-rows: 1fr 240px;
-      height: 100vh;
-    }
+    main { display: grid; grid-template-rows: 1fr 240px; height: 100vh; }
     #map { width: 100%; height: 100%; }
     .artifacts {
-      background: var(--panel);
-      border-top: 1px solid var(--border);
-      padding: 12px 16px;
-      display: flex;
-      gap: 14px;
-      overflow-x: auto;
-      align-items: center;
+      background: var(--panel); border-top: 1px solid var(--border);
+      padding: 12px 16px; display: flex; gap: 14px; overflow-x: auto; align-items: center;
     }
-    .artifact-item {
-      flex: 0 0 auto;
-      height: 100%;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
+    .artifact-item { flex: 0 0 auto; height: 100%; display: flex; flex-direction: column; gap: 6px; }
     .artifact-item span { font-size: 11px; color: var(--muted); }
-    .artifact-item img {
-      height: 185px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: #090d14;
-    }
-    .metric { font-size: 12px; display: flex; justify-content: space-between; }
-    .metric strong { color: var(--text); }
+    .artifact-item img { height: 185px; border-radius: 8px; border: 1px solid var(--border); background: #090d14; }
+    .metric { font-size: 12px; display: flex; justify-content: space-between; gap: 8px; }
+    .metric strong { color: var(--text); text-align: right; }
     .verdict {
-      font-size: 12px;
-      padding: 8px 10px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: rgba(52,211,153,0.08);
-      color: var(--green);
+      font-size: 12px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
+      background: rgba(52,211,153,0.08); color: var(--green);
     }
     .verdict.warn { background: rgba(251,191,36,0.08); color: var(--amber); }
     .verdict.err { background: rgba(248,113,113,0.08); color: var(--red); }
-    .hint { font-size: 11px; color: var(--muted); margin-top: 4px; line-height: 1.4; }
+    .hint { font-size: 11px; color: var(--muted); margin-top: 2px; line-height: 1.4; }
     .check { display: flex; align-items: center; gap: 8px; }
     .check input { width: auto; }
     .check label { margin: 0; }
     .alt { font-size: 11px; color: var(--muted); }
-    .row.wide-left { grid-template-columns: 1fr 84px; }
-    .row > div { min-width: 0; }
+    details.sub { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; background: rgba(0,0,0,0.15); }
+    details.sub summary { font-size: 12px; color: var(--muted); cursor: pointer; font-weight: 600; }
   </style>
 </head>
 <body>
   <aside>
     <div>
       <h1>Acoustic Fly-over Geolocation</h1>
-      <div class="subtitle">Automated Doppler OSINT Pipeline (v0.2)</div>
-    </div>
-
-    <div class="card">
-      <h2>1-Click Synthetic Blind Test</h2>
-      <div class="row">
-        <div>
-          <label for="seed">Scenario Seed</label>
-          <input id="seed" type="number" value="23" />
-        </div>
-        <div style="display:flex;align-items:flex-end;">
-          <button id="demoBtn">Run Blind Test</button>
-        </div>
-      </div>
+      <div class="subtitle">Automated Doppler &times; ADS-B &times; Atmosphere &times; Terrain</div>
     </div>
 
     <form id="uploadForm" class="card" novalidate>
-      <h2>Upload Real Footage</h2>
+      <h2>Geolocate Recording</h2>
       <div>
-        <label for="mediaFile">Audio / Video File</label>
+        <label for="mediaFile">Audio / Video Recording</label>
         <input id="mediaFile" type="file" />
+        <div id="mediaInspectBox" class="hint" style="display:none;"></div>
       </div>
 
       <div>
-        <label for="adsbProvider">ADS-B Source</label>
-        <select id="adsbProvider">
-          <option value="adsblol" selected>adsb.lol archive (download automatically)</option>
-          <option value="local">Local readsb folder or CSV</option>
-        </select>
-        <div class="hint" id="adsbHint">Downloads about 3 GB per day once, keeps only aircraft in your area, and reuses it for later jobs. Each day is published a few hours after it ends (UTC).</div>
-      </div>
-      <div id="adsbSrcGroup" style="display:none;">
-        <label for="adsbSrc">Traces Path (on this computer)</label>
-        <input id="adsbSrc" type="text" placeholder="/path/to/traces" />
-      </div>
-
-      <div>
-        <label for="country">Area</label>
+        <label for="country">Country</label>
         <select id="country">
-          <option value="india" selected>India (country-wide ΔT search, needs 2 flyovers)</option>
+          <option value="india" selected>India (automatic country-wide discovery)</option>
           <option value="us">United States (CONUS)</option>
           <option value="uk">United Kingdom</option>
           <option value="germany">Germany</option>
           <option value="france">France</option>
           <option value="japan">Japan</option>
-          <option value="">Custom BBox</option>
+          <option value="">Custom Bounding Box</option>
         </select>
       </div>
-      <div id="bboxGroup" style="display:none;">
-        <label for="bbox">Custom BBox (lat_min,lat_max,lon_min,lon_max)</label>
-        <input id="bbox" type="text" placeholder="28.4,28.9,76.8,77.4" />
+
+      <div id="gpsPriorBox" class="check" style="display:none;">
+        <input id="useGpsPrior" type="checkbox" />
+        <label for="useGpsPrior" id="gpsPriorLabel">Use embedded GPS as unverified search-area prior</label>
       </div>
 
-      <div class="check">
-        <input id="useMeta" type="checkbox" checked />
-        <label for="useMeta">Use the file's own timestamp when it has one</label>
-      </div>
-      <div>
-        <label for="tz">Times below are in</label>
-        <select id="tz"></select>
-      </div>
-      <div>
-        <label for="startIso">Window start</label>
-        <input id="startIso" type="datetime-local" step="1" />
-      </div>
-      <div>
-        <label for="endIso">Window end</label>
-        <input id="endIso" type="datetime-local" step="1" />
-      </div>
-      <div class="hint">Leave the window empty to build it from the file timestamp (±1 h around the clip).</div>
-      <div class="row wide-left">
-        <div>
-          <label for="recStart">Recording start (if known)</label>
-          <input id="recStart" type="datetime-local" step="1" />
+      <div id="timeFallbackGroup" style="display:none;">
+        <div class="verdict warn" id="timePromptMsg" style="margin-bottom:8px;">
+          Recording time could not be reliably read from file metadata. Enter an approximate window:
         </div>
-        <div>
-          <label for="recTol">± seconds</label>
-          <input id="recTol" type="number" min="0" step="1" placeholder="60" />
+        <div class="row">
+          <div><label for="startIso">Window start</label><input id="startIso" type="datetime-local" step="1" /></div>
+          <div><label for="endIso">Window end</label><input id="endIso" type="datetime-local" step="1" /></div>
+        </div>
+        <div class="row wide-left" style="margin-top:6px;">
+          <div><label for="recStart">Recording start (optional)</label><input id="recStart" type="datetime-local" step="1" /></div>
+          <div><label for="recTol">&plusmn; sec</label><input id="recTol" type="number" min="0" step="1" placeholder="60" /></div>
+        </div>
+        <div style="margin-top:6px;">
+          <label for="tz">Timezone</label>
+          <select id="tz"></select>
         </div>
       </div>
 
-      <div class="row">
-        <div>
-          <label for="elev">Ground Elev (m, fallback)</label>
-          <input id="elev" type="number" value="250" />
-        </div>
-        <div>
-          <label for="tempC">Temp (°C, optional)</label>
-          <input id="tempC" type="number" step="0.1" placeholder="15" />
-        </div>
-      </div>
-      <div class="check">
-        <input id="useAtmo" type="checkbox" checked />
-        <label for="useAtmo">Correct aircraft altitudes (geoid height + QNH from the nearest METAR)</label>
-      </div>
-      <div>
-        <label for="qnh">QNH override (hPa, optional)</label>
-        <input id="qnh" type="number" step="0.1" min="900" max="1090" placeholder="from METAR" />
-      </div>
-      <div class="check">
-        <input id="useDem" type="checkbox" checked />
-        <label for="useDem">Download Copernicus 30 m terrain for the search area</label>
-      </div>
-      <div>
-        <label for="usePurpose">Declared Use Purpose (required)</label>
-        <select id="usePurpose" required>
-          <option value="">Select purpose...</option>
-          <option value="osint_verification">Public / news media OSINT verification</option>
-          <option value="research">Academic research, CTF, or teaching</option>
-          <option value="lawful_investigation">Investigation with lawful authority / consent</option>
-        </select>
-        <div class="hint">Out of scope: locating a private individual's home or movements. All runs are logged.</div>
-      </div>
-      <div>
-        <label for="purposeNote">Purpose note (optional, logged)</label>
-        <input id="purposeNote" type="text" placeholder="e.g. News clip verification, Oct 2026" />
-      </div>
-      <details>
-        <summary style="font-size:12px;color:var(--muted);cursor:pointer;">Advanced acoustic &amp; trace overrides</summary>
+      <details class="sub">
+        <summary>Advanced Settings</summary>
         <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+          <div>
+            <label for="adsbProvider">ADS-B Provider</label>
+            <select id="adsbProvider">
+              <option value="adsblol" selected>adsb.lol archive (automatic)</option>
+              <option value="opensky_trino">OpenSky Network Trino (authorized)</option>
+              <option value="local">Local readsb folder or CSV</option>
+            </select>
+          </div>
+          <div id="adsbSrcGroup" style="display:none;">
+            <label for="adsbSrc">Local Traces Path</label>
+            <input id="adsbSrc" type="text" placeholder="/path/to/traces" />
+          </div>
+          <div id="bboxGroup" style="display:none;">
+            <label for="bbox">Custom BBox (lat_min,lat_max,lon_min,lon_max)</label>
+            <input id="bbox" type="text" placeholder="28.4,28.9,76.8,77.4" />
+          </div>
+          <div class="check">
+            <input id="useMeta" type="checkbox" checked />
+            <label for="useMeta">Use file timestamp when reliable</label>
+          </div>
+          <div class="check">
+            <input id="useAtmo" type="checkbox" checked />
+            <label for="useAtmo">Automatic atmosphere (geoid + radiosonde + gridded + METAR)</label>
+          </div>
+          <div class="check">
+            <input id="useDem" type="checkbox" checked />
+            <label for="useDem">Automatic Copernicus 30 m terrain DEM</label>
+          </div>
           <div class="row">
             <div><label for="winS">Window (s)</label><input id="winS" type="number" step="0.1" min="0.2" max="5" value="1.0" /></div>
             <div><label for="hopS">Hop (s)</label><input id="hopS" type="number" step="0.05" min="0.05" max="2" value="0.2" /></div>
@@ -301,26 +181,45 @@
           </div>
           <div class="check">
             <input id="noMonotone" type="checkbox" />
-            <label for="noMonotone">Allow rising pitch in trace (turning aircraft)</label>
+            <label for="noMonotone">Allow rising pitch in trace</label>
+          </div>
+          <div class="row">
+            <div><label for="elev">Fallback Elev (m)</label><input id="elev" type="number" value="250" /></div>
+            <div><label for="tempC">Temp override (&deg;C)</label><input id="tempC" type="number" step="0.1" placeholder="auto" /></div>
+          </div>
+          <div>
+            <label for="qnh">QNH override (hPa)</label>
+            <input id="qnh" type="number" step="0.1" min="900" max="1090" placeholder="auto" />
           </div>
         </div>
       </details>
+
       <div class="verdict err" id="formError" style="display:none;"></div>
-      <button type="submit" id="uploadBtn">Run Geolocation</button>
+      <button type="submit" id="uploadBtn">Start Analysis</button>
+      <div class="hint">
+        Acceptable use: intended for lawful geospatial verification, journalism, and research. Do not use to target private individuals' homes or movements.
+      </div>
     </form>
 
     <details class="card">
-      <summary style="font-size:13px;font-weight:600;color:var(--muted);cursor:pointer;">THUNDER MODE (LIGHTNING CSV)</summary>
-      <form id="thunderForm" style="display:flex;flex-direction:column;gap:8px;margin-top:8px;" novalidate>
-        <div><label for="thunderMedia">Audio / Video File</label><input id="thunderMedia" type="file" /></div>
-        <div><label for="strikesCsv">Lightning Strikes CSV (time,lat,lon)</label><input id="strikesCsv" type="file" accept=".csv" /></div>
-        <div><label for="thunderBbox">BBox (lat_min,lat_max,lon_min,lon_max)</label><input id="thunderBbox" type="text" placeholder="28.4,28.9,76.8,77.4" /></div>
+      <summary style="font-size:12px;font-weight:600;color:var(--muted);cursor:pointer;">SYNTHETIC BLIND TEST &amp; THUNDER MODE</summary>
+      <div style="display:flex;flex-direction:column;gap:10px;margin-top:8px;">
         <div class="row">
-          <div><label for="thunderStart">Start</label><input id="thunderStart" type="datetime-local" step="1" /></div>
-          <div><label for="thunderEnd">End</label><input id="thunderEnd" type="datetime-local" step="1" /></div>
+          <div><label for="seed">Scenario Seed</label><input id="seed" type="number" value="23" /></div>
+          <div style="display:flex;align-items:flex-end;"><button type="button" id="demoBtn">Run Blind Test</button></div>
         </div>
-        <button type="submit" id="thunderBtn">Run Thunder Geolocation</button>
-      </form>
+        <form id="thunderForm" style="display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--border);padding-top:8px;" novalidate>
+          <div class="hint">Thunder envelope geolocation (requires lightning strikes CSV)</div>
+          <div><label for="thunderMedia">Audio / Video File</label><input id="thunderMedia" type="file" /></div>
+          <div><label for="strikesCsv">Lightning Strikes CSV (time,lat,lon)</label><input id="strikesCsv" type="file" accept=".csv" /></div>
+          <div><label for="thunderBbox">BBox (lat_min,lat_max,lon_min,lon_max)</label><input id="thunderBbox" type="text" placeholder="28.4,28.9,76.8,77.4" /></div>
+          <div class="row">
+            <div><label for="thunderStart">Start</label><input id="thunderStart" type="datetime-local" step="1" /></div>
+            <div><label for="thunderEnd">End</label><input id="thunderEnd" type="datetime-local" step="1" /></div>
+          </div>
+          <button type="submit" id="thunderBtn">Run Thunder Geolocation</button>
+        </form>
+      </div>
     </details>
 
     <div class="card" id="statusCard" style="display:none;">
@@ -337,13 +236,32 @@
   <main>
     <div id="map"></div>
     <div class="artifacts" id="artifactsBar">
-      <div style="color:var(--muted);font-size:13px;">Run a synthetic blind test or upload footage to inspect spectrograms, fitted Doppler curves, and the confidence heatmap.</div>
+      <div style="color:var(--muted);font-size:13px;">Upload a recording or run a synthetic blind test to inspect spectrograms, Doppler fits, and the confidence heatmap.</div>
     </div>
   </main>
 
   <script>
     const $ = (id) => document.getElementById(id);
     const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+    const STAGE_LABELS = {
+      queued: 'Queued',
+      simulating: 'Generating blind test',
+      ingesting: 'Media ingestion',
+      metadata_analysis: 'Timestamp analysis',
+      gatekeeper: 'Acoustic event detection',
+      gatekeeper_rejected: 'No flyover detected',
+      adsb_fetch: 'ADS-B data collection',
+      track_reconstruction: 'Aircraft-track reconstruction',
+      hotspot_discovery: 'Candidate-location discovery',
+      atmospheric_retrieval: 'Atmospheric data retrieval',
+      radiosonde_selection: 'Radiosonde station selection',
+      terrain_analysis: 'Terrain analysis',
+      geolocating: 'Geolocation',
+      verifying: 'Final verification',
+      completed: 'Completed',
+      error: 'Error'
+    };
 
     const map = new maplibregl.Map({
       container: 'map',
@@ -356,11 +274,11 @@
     let markers = [];
     let pollTimer = null;
     let artifactsKey = '';
+    let inspectedMeta = null;
 
-    // Timezone picker: browser zone first, then common ones
     (function initTz() {
-      const local = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-      const zones = [local, 'Asia/Kolkata', 'UTC', 'Europe/London', 'Europe/Berlin', 'America/New_York',
+      const local = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Kolkata';
+      const zones = ['Asia/Kolkata', local, 'UTC', 'Europe/London', 'Europe/Berlin', 'America/New_York',
                      'America/Chicago', 'America/Los_Angeles', 'Asia/Tokyo', 'Asia/Dubai', 'Asia/Singapore'];
       [...new Set(zones)].forEach(z => {
         const o = document.createElement('option');
@@ -372,6 +290,7 @@
     function setBusy(busy) {
       $('demoBtn').disabled = busy;
       $('uploadBtn').disabled = busy;
+      $('thunderBtn').disabled = busy;
     }
 
     function showFormError(msg) {
@@ -386,6 +305,40 @@
       ['tracks-layer', 'heatmap-layer', 'plateau-layer'].forEach(id => { if (map.getLayer(id)) map.removeLayer(id); });
       ['tracks-src', 'heatmap-src', 'plateau-src'].forEach(id => { if (map.getSource(id)) map.removeSource(id); });
     }
+
+    $('mediaFile').addEventListener('change', async () => {
+      const file = $('mediaFile').files[0];
+      inspectedMeta = null;
+      $('gpsPriorBox').style.display = 'none';
+      $('useGpsPrior').checked = false;
+      if (!file) { $('mediaInspectBox').style.display = 'none'; return; }
+      const box = $('mediaInspectBox');
+      box.style.display = 'block';
+      box.textContent = 'Inspecting media metadata...';
+      try {
+        const fd = new FormData();
+        fd.append('file', file);
+        const r = await fetch('/api/media/inspect', { method: 'POST', body: fd });
+        if (!r.ok) throw new Error('inspect failed');
+        const info = await r.json();
+        inspectedMeta = info;
+        const ti = info.time_info || {};
+        if (ti.found && !ti.needs_user_time) {
+          box.textContent = `${info.duration_s}s audio | reliable timestamp (${ti.source}: ${ti.rec_start_iso})`;
+          $('timeFallbackGroup').style.display = 'none';
+        } else {
+          box.textContent = `${info.duration_s}s audio | ${(ti.warnings || ['no usable timestamp'])[0]}`;
+          $('timeFallbackGroup').style.display = 'block';
+        }
+        if (ti.gps_prior) {
+          $('gpsPriorBox').style.display = 'flex';
+          $('gpsPriorLabel').textContent = `Use embedded GPS (${ti.gps_prior.lat.toFixed(3)}, ${ti.gps_prior.lon.toFixed(3)}) as unverified search prior`;
+        }
+      } catch (_) {
+        box.textContent = 'Could not pre-inspect file; enter window if metadata is missing.';
+        $('timeFallbackGroup').style.display = 'block';
+      }
+    });
 
     function renderResultOnMap(res) {
       clearMapOverlays();
@@ -412,12 +365,11 @@
         map.addLayer({ id: 'plateau-layer', type: 'circle', source: 'plateau-src',
           paint: { 'circle-radius': 2, 'circle-color': '#a78bfa', 'circle-opacity': 0.6 } });
       }
-      const bestMarker = new maplibregl.Marker({ color: '#38bdf8' })
+      markers.push(new maplibregl.Marker({ color: '#38bdf8' })
         .setLngLat([best.lon, best.lat])
         .setPopup(new maplibregl.Popup().setHTML(
-          `<strong>Estimated Location</strong><br/>${best.lat.toFixed(5)}, ${best.lon.toFixed(5)}<br/>Flights: ${esc(best.flight1)} / ${esc(best.flight2)}`))
-        .addTo(map);
-      markers.push(bestMarker);
+          `<strong>Estimated Location</strong><br/>${best.lat.toFixed(5)}, ${best.lon.toFixed(5)}<br/>Flights: ${esc(best.flight1)} / ${esc(best.flight2 || '-')}`))
+        .addTo(map));
       (res.alternatives || []).forEach(a => {
         markers.push(new maplibregl.Marker({ color: '#64748b', scale: 0.7 })
           .setLngLat([a.lon, a.lat])
@@ -439,23 +391,35 @@
       const base = `/api/jobs/${encodeURIComponent(job.job_id)}/artifacts/`;
       if (job.gatekeeper && job.gatekeeper.spec_png) items.push({ label: 'Whitened Spectrogram', url: base + job.gatekeeper.spec_png });
       ((job.gatekeeper && job.gatekeeper.events) || []).forEach(ev => {
-        if (ev.fit_png) items.push({ label: `${ev.name} Doppler Fit (v=${(ev.v_ms || 0).toFixed(1)} m/s)${ev.selected === false ? ', not used' : ''}${(ev.notes || []).length ? ` · ${ev.notes.length} note(s) in log` : ''}`, url: base + ev.fit_png });
+        if (ev.fit_png) items.push({ label: `${ev.name} Doppler Fit (v=${(ev.v_ms || 0).toFixed(1)} m/s)`, url: base + ev.fit_png });
       });
       if (job.result && job.result.heatmap_png) items.push({ label: 'Score Heatmap', url: base + job.result.heatmap_png });
       const key = items.map(i => i.url).join('|');
-      if (!items.length || key === artifactsKey) return;  // avoid reloading images on every poll
+      if (!items.length || key === artifactsKey) return;
       artifactsKey = key;
       $('artifactsBar').innerHTML = items.map(it =>
         `<div class="artifact-item"><span>${esc(it.label)}</span><img src="${esc(it.url)}" alt="${esc(it.label)}" /></div>`).join('');
     }
 
-    function timeSummary(job) {
-      const t = job.time_info;
-      if (!t) return '';
-      const src = { metadata: 'file timestamp', user: 'your input' };
+    function renderProvenance(job, r) {
+      const cov = r.coverage || {};
+      const atmo = r.atmosphere || {};
+      const ua = atmo.upper_air || {};
+      const st = ua.selected_station || {};
+      const ta = r.terrain_analysis || {};
+      const tc = (r.best || {}).trace_check || {};
       return `
-        <div class="metric"><span>ADS-B window (UTC)</span><strong>${esc(t.window_start_iso)} → ${esc(t.window_end_iso)}</strong></div>
-        <div class="alt">Window from ${esc(src[t.window_source] || t.window_source)}${t.rec_start_iso ? `; clock ${esc(t.rec_start_iso)} ±${Math.round(t.rec_start_tol_s || 60)} s (${esc(src[t.clock_source] || '')})` : '; no recording clock'}</div>`;
+        <details class="sub" style="margin-top:6px;">
+          <summary>Technical Provenance</summary>
+          <div style="display:flex;flex-direction:column;gap:4px;margin-top:6px;">
+            <div class="metric"><span>ADS-B Coverage</span><strong>${esc(cov.coverage_tier || '-')} (${esc(cov.usable_tracks ?? '-')} tracks)</strong></div>
+            <div class="metric"><span>Atmospheric Sources</span><strong>${esc((ua.sources_used || ['standard']).join(', '))}</strong></div>
+            <div class="metric"><span>Radiosonde Station</span><strong>${esc(st.id ? `${st.id} (${st.dist_km} km)` : 'none')}</strong></div>
+            <div class="metric"><span>Profile Quality</span><strong>${esc(ua.profile_quality || '-')} (c_eff ${esc(ua.c_eff_ms || '-')} m/s)</strong></div>
+            <div class="metric"><span>Terrain Model</span><strong>${esc((r.dem && r.dem.mode) || '-')} (relief ${esc(ta.relief_m ?? '-')} m)</strong></div>
+            <div class="metric"><span>Trace Consistency</span><strong>${tc.consistent === false ? 'INCONSISTENT' : 'Consistent'}</strong></div>
+          </div>
+        </details>`;
     }
 
     async function pollJob(jobId) {
@@ -471,7 +435,7 @@
         return;
       }
       $('statusCard').style.display = 'flex';
-      $('stagePill').textContent = job.stage;
+      $('stagePill').textContent = STAGE_LABELS[job.stage] || job.stage;
       $('progressFill').style.width = `${job.progress_pct}%`;
       const logs = $('logsBox');
       const atBottom = logs.scrollTop + logs.clientHeight >= logs.scrollHeight - 4;
@@ -483,25 +447,25 @@
         clearInterval(pollTimer);
         const r = job.result, b = r.best;
         const v = r.verdict || '';
-        const isWarn = v.includes('STRIP') || v.includes('AMBIGUOUS') || v.includes('NO CONSISTENT');
+        const conf = r.confidence || {};
+        const isWarn = conf.level === 'low' || v.includes('STRIP') || v.includes('AMBIGUOUS');
         const alts = (r.alternatives || []).map(a =>
-          `<div class="alt">Alt ${esc(a.area)}: ${a.lat.toFixed(4)}, ${a.lon.toFixed(4)} (score ${a.score != null ? a.score.toFixed(3) : '-'})</div>`).join('');
+          `<div class="alt">Alt ${esc(a.area)}: ${a.lat.toFixed(4)}, ${a.lon.toFixed(4)} (${esc(a.coverage_tier || '-')})</div>`).join('');
         $('resultSummary').innerHTML = `
-          <div class="verdict ${isWarn ? 'warn' : ''}">${esc(v)}</div>
+          <div class="verdict ${isWarn ? 'warn' : ''}">${esc(v)} &middot; Confidence: ${esc((conf.level || 'medium').toUpperCase())}</div>
+          ${conf.geometry === 'strip_or_ambiguous' ? '<div class="hint" style="color:var(--amber);">Geometry supports a strip or multiple candidates rather than a unique point.</div>' : ''}
           <div class="metric"><span>Coordinates</span><strong>${b.lat.toFixed(5)}, ${b.lon.toFixed(5)}</strong></div>
           <div class="metric"><span>Matched Flights</span><strong>${esc(b.flight1 || '-')} / ${esc(b.flight2 || '-')}</strong></div>
           <div class="metric"><span>0.9 Region Radius</span><strong>${Math.round(r.region_max_radius_m || 0)} m</strong></div>
-          <div class="metric"><span>Elevation</span><strong>${esc((r.dem && r.dem.mode) || '-')}</strong></div>
-          ${r.atmosphere ? `<div class="metric"><span>Altitude datum</span><strong>N ${Number(r.atmosphere.geoid_n_m).toFixed(1)} m, QNH ${Number(r.atmosphere.qnh_used_hpa).toFixed(1)} hPa</strong></div>
-          <div class="alt">${r.atmosphere.metar ? `METAR ${esc(r.atmosphere.metar.icao)} ${esc(r.atmosphere.metar.valid)}, ${esc(r.atmosphere.metar.dist_km)} km` : esc((r.atmosphere.notes || []).join('; '))}</div>` : ''}
           ${r.truth_error_m !== undefined ? `<div class="metric"><span>Blind Truth Error</span><strong>${esc(r.truth_error_m)} m</strong></div>` : ''}
-          ${timeSummary(job)}${alts}
+          ${alts}
+          ${renderProvenance(job, r)}
           <a href="/api/jobs/${encodeURIComponent(job.job_id)}/report" download="report_${esc(job.job_id)}.md" style="display:inline-block;margin-top:6px;font-size:12px;color:var(--accent);">Download Verification Report (.md)</a>`;
         renderResultOnMap(r);
         setBusy(false);
       } else if (job.status === 'failed') {
         clearInterval(pollTimer);
-        $('resultSummary').innerHTML = `<div class="verdict err">${esc(job.error || 'Job failed')}</div>${timeSummary(job)}`;
+        $('resultSummary').innerHTML = `<div class="verdict err">${esc(job.error || 'Job failed')}</div>`;
         setBusy(false);
       }
     }
@@ -543,42 +507,40 @@
     $('adsbProvider').addEventListener('change', (e) => {
       const local = e.target.value === 'local';
       $('adsbSrcGroup').style.display = local ? 'block' : 'none';
-      $('adsbHint').style.display = local ? 'none' : 'block';
     });
 
     $('uploadForm').addEventListener('submit', (e) => {
       e.preventDefault();
       const file = $('mediaFile').files[0];
-      if (!file) return showFormError('Choose an audio or video file.');
+      if (!file) return showFormError('Choose an audio or video recording.');
       const country = $('country').value;
       const bbox = $('bbox').value.trim();
-      if (!country && !bbox) return showFormError('Enter a custom bbox, or choose a country.');
+      if (!country && !bbox) return showFormError('Enter a custom bounding box, or choose a country.');
       const provider = $('adsbProvider').value;
       if (provider === 'local' && !$('adsbSrc').value.trim()) return showFormError('Enter the local traces path.');
       const start = $('startIso').value, end = $('endIso').value;
       if (!!start !== !!end) return showFormError('Give both window start and end, or neither.');
-      if (!start && !$('useMeta').checked) return showFormError('Enter a search window, or allow the file timestamp.');
+      if (!start && (!$('useMeta').checked || (inspectedMeta && inspectedMeta.time_info && inspectedMeta.time_info.needs_user_time))) {
+        $('timeFallbackGroup').style.display = 'block';
+        return showFormError('Recording time metadata is missing or unreliable; enter an approximate time window.');
+      }
 
       const fd = new FormData();
       fd.append('file', file);
       fd.append('adsb_provider', provider);
       if (provider === 'local') fd.append('adsb_src', $('adsbSrc').value.trim());
-      if (country) fd.append('country', country); else fd.append('bbox', bbox);  // hidden bbox never overrides a country
-      fd.append('timezone', $('tz').value);
+      if (country) fd.append('country', country); else fd.append('bbox', bbox);
+      fd.append('timezone', $('tz').value || 'Asia/Kolkata');
       if (start) { fd.append('start_iso', start); fd.append('end_iso', end); }
       if ($('recStart').value) fd.append('rec_start', $('recStart').value);
       if ($('recTol').value !== '') fd.append('rec_start_tol', $('recTol').value);
       fd.append('use_metadata_time', $('useMeta').checked ? 'true' : 'false');
+      fd.append('use_gps_prior', $('useGpsPrior').checked ? 'true' : 'false');
       fd.append('ground_elev_m', $('elev').value || '250');
-      const tc = $('tempC').value;
-      if (tc !== '') fd.append('temp_c', tc);
+      if ($('tempC').value !== '') fd.append('temp_c', $('tempC').value);
       fd.append('allow_dem_download', $('useDem').checked ? 'true' : 'false');
       fd.append('auto_atmosphere', $('useAtmo').checked ? 'true' : 'false');
       if ($('qnh').value !== '') fd.append('qnh_hpa', $('qnh').value);
-      const purpose = $('usePurpose').value;
-      if (!purpose) return showFormError('Select a declared use purpose (private-person tracking is out of scope).');
-      fd.append('use_purpose', purpose);
-      if ($('purposeNote').value.trim()) fd.append('purpose_note', $('purposeNote').value.trim());
       fd.append('win_s', $('winS').value || '1.0');
       fd.append('hop_s', $('hopS').value || '0.2');
       fd.append('fmin', $('fmin').value || '40');
@@ -594,19 +556,15 @@
       e.preventDefault();
       const f = $('thunderMedia').files[0], s = $('strikesCsv').files[0];
       if (!f || !s) return showFormError('Choose both an audio/video file and a lightning strikes CSV.');
-      const purpose = $('usePurpose').value;
-      if (!purpose) return showFormError('Select a declared use purpose above before running Thunder Mode.');
       const fd = new FormData();
       fd.append('file', f);
       fd.append('strikes', s);
       fd.append('bbox', $('thunderBbox').value.trim());
       fd.append('start_iso', $('thunderStart').value);
       fd.append('end_iso', $('thunderEnd').value);
-      fd.append('timezone', $('tz').value);
+      fd.append('timezone', $('tz').value || 'Asia/Kolkata');
       fd.append('ground_elev_m', $('elev').value || '250');
       fd.append('allow_dem_download', $('useDem').checked ? 'true' : 'false');
-      fd.append('use_purpose', purpose);
-      if ($('purposeNote').value.trim()) fd.append('purpose_note', $('purposeNote').value.trim());
       submitJob('/api/jobs/thunder', { method: 'POST', body: fd });
     });
   </script>

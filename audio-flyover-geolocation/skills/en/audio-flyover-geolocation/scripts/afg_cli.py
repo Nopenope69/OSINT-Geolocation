@@ -301,6 +301,15 @@ def cmd_score(a):
     spec = audio.load_spec(a.spec)
     dem = _dem(a)
     c = _c(a)
+    wind_ecef = None
+    if getattr(a, "wind_speed", 0.0):
+        from afg.geo import enu_vectors_to_ecef
+        la_c, lo_c = float(np.median(cand["lat"])), float(np.median(cand["lon"]))
+        wdir_rad = np.radians(float(getattr(a, "wind_dir", 0.0)))
+        w_e = -float(a.wind_speed) * float(np.sin(wdir_rad))
+        w_n = -float(a.wind_speed) * float(np.cos(wdir_rad))
+        wind_ecef = enu_vectors_to_ecef(la_c, lo_c, np.array([w_e]), np.array([w_n]), np.array([0.0]))[0]
+        log(f"wind advection: {a.wind_speed:.1f} m/s from {a.wind_dir:.0f} deg")
     harm = [float(h) for h in a.harmonics.split(",")]
     clock = None
     if a.rec_start:
@@ -313,7 +322,8 @@ def cmd_score(a):
         log("note: the search used --rec-start; pass it to score as well to keep the time shift inside that clock")
     info = {}
     ranked, ucand, cs = score_candidates(cand, R, spec, events, dem, c, a.mic_height, a.top_pairs, 4, a.sub_m, 1,
-                                         traces, harm, a.lock, a.half_window, a.delta_max, a.f_rel, clock, info=info)
+                                         traces, harm, a.lock, a.half_window, a.delta_max, a.f_rel, clock,
+                                         info=info, wind_ecef=wind_ecef)
     if not ranked:
         why = []
         if info.get("rejected_clock"):
@@ -324,7 +334,7 @@ def cmd_score(a):
         raise SystemExit(f"nothing scored out of {info.get('unique_candidates', len(cand))} candidates"
                          + (": " + "; ".join(why) if why else ""))
     nev = len(events)
-    trace_check(R, ranked, events, all_traces, fits, c, a.mic_height, a.half_window, a.f_rel)
+    trace_check(R, ranked, events, all_traces, fits, c, a.mic_height, a.half_window, a.f_rel, wind_ecef=wind_ecef)
     ranked = rank_consistent(ranked, nev)
     # alternatives and margins among the hypotheses that reproduce the traced curves (two events)
     pool = [r for r in ranked if r["trace_check"]["consistent"] is not False] if nev > 1 else ranked
@@ -356,7 +366,7 @@ def cmd_score(a):
     base = os.path.splitext(a.out)[0]
     # overlays for top-3
     for k, r in enumerate(ranked[:3]):
-        ov = model_overlay(R, r, events, dem, c, a.mic_height)
+        ov = model_overlay(R, r, events, dem, c, a.mic_height, wind_ecef=wind_ecef)
         if not ov:
             continue
         for e, o in zip(events, ov):
@@ -367,7 +377,7 @@ def cmd_score(a):
     if not a.no_heatmap:
         la, lo, tot_g, per_g, E, N = heatmap(R, spec, events, dem, ranked[0], c, a.mic_height, a.heat_radius,
                                              a.heat_step, traces, harm, a.lock, a.half_window, a.delta_max, a.f_rel,
-                                             clock)
+                                             clock, wind_ecef=wind_ecef)
         _plot_heat(base + ".heatmap.png", E, N, tot_g, per_g, ranked[0])
         k = np.nanargmax(tot_g)
         summary["heatmap_peak"] = {"lat": float(la.ravel()[k]), "lon": float(lo.ravel()[k]), "score": float(np.nanmax(tot_g))}
@@ -716,6 +726,8 @@ def main(argv=None):
     def phys(sp):
         sp.add_argument("--c", type=float, help="speed of sound m/s (default 343, or from --temp-c)")
         sp.add_argument("--temp-c", type=float, help="air temperature (deg C) near the ground at recording time")
+        sp.add_argument("--wind-speed", type=float, default=0.0, help="mean wind speed (m/s) for emission-time advection")
+        sp.add_argument("--wind-dir", type=float, default=0.0, help="meteorological wind direction (deg from N)")
 
     def demargs(sp):
         sp.add_argument("--dem", nargs="+", help="GeoTIFF DEM tile(s) (Copernicus GLO-30, 3DEP, SRTM)")
