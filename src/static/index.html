@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Acoustic Fly-over Geolocation</title>
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" />
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <style>
+    :root {
+      --bg: #0b1018;
+      --panel: #121924;
+      --border: #223044;
+      --text: #e6edf5;
+      --muted: #8fa3bc;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: grid;
+      grid-template-columns: 380px 1fr;
+      height: 100vh;
+      overflow: hidden;
+    }
+    aside {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 18px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    h1 { font-size: 18px; margin: 0; letter-spacing: -0.02em; }
+    .subtitle { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .card {
+      background: rgba(255,255,255,0.02);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0; }
+    label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 4px; }
+    input, select, button {
+      width: 100%;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0d141f;
+      color: var(--text);
+      padding: 8px 10px;
+      font-size: 13px;
+    }
+    button {
+      background: #0284c7;
+      border-color: #0369a1;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    button:hover { background: #0369a1; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .progress-bar {
+      height: 6px;
+      background: #0d141f;
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 0.3s ease;
+    }
+    .stage-pill {
+      display: inline-block;
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: rgba(56,189,248,0.12);
+      color: var(--accent);
+      border: 1px solid rgba(56,189,248,0.3);
+      font-weight: 600;
+    }
+    .logs {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      background: #090d14;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+      max-height: 160px;
+      overflow-y: auto;
+      color: #b8c7d9;
+      white-space: pre-wrap;
+    }
+    main {
+      display: grid;
+      grid-template-rows: 1fr 240px;
+      height: 100vh;
+    }
+    #map { width: 100%; height: 100%; }
+    .artifacts {
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      padding: 12px 16px;
+      display: flex;
+      gap: 14px;
+      overflow-x: auto;
+      align-items: center;
+    }
+    .artifact-item {
+      flex: 0 0 auto;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .artifact-item span { font-size: 11px; color: var(--muted); }
+    .artifact-item img {
+      height: 185px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #090d14;
+    }
+    .metric { font-size: 12px; display: flex; justify-content: space-between; }
+    .metric strong { color: var(--text); }
+    .verdict {
+      font-size: 12px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: rgba(52,211,153,0.08);
+      color: var(--green);
+    }
+    .verdict.warn { background: rgba(251,191,36,0.08); color: var(--amber); }
+    .verdict.err { background: rgba(248,113,113,0.08); color: var(--red); }
+  </style>
+</head>
+<body>
+  <aside>
+    <div>
+      <h1>Acoustic Fly-over Geolocation</h1>
+      <div class="subtitle">Automated Doppler OSINT Pipeline (v0.1)</div>
+    </div>
+
+    <div class="card">
+      <h2>1-Click Synthetic Blind Test</h2>
+      <div class="row">
+        <div>
+          <label for="seed">Scenario Seed</label>
+          <input id="seed" type="number" value="23" />
+        </div>
+        <div style="display:flex;align-items:flex-end;">
+          <button id="demoBtn">Run Blind Test</button>
+        </div>
+      </div>
+    </div>
+
+    <form id="uploadForm" class="card">
+      <h2>Upload Real Footage</h2>
+      <div>
+        <label for="mediaFile">Audio / Video File</label>
+        <input id="mediaFile" type="file" required />
+      </div>
+      <div>
+        <label for="adsbSrc">ADS-B Traces Path (readsb dir or CSV)</label>
+        <input id="adsbSrc" type="text" placeholder="/path/to/traces" required />
+      </div>
+      <div>
+        <label for="country">Country (No rough location needed for 2+ flyovers)</label>
+        <select id="country">
+          <option value="india" selected>India (Country-Wide ΔT Search)</option>
+          <option value="us">United States (CONUS)</option>
+          <option value="uk">United Kingdom</option>
+          <option value="germany">Germany</option>
+          <option value="france">France</option>
+          <option value="japan">Japan</option>
+          <option value="">Custom BBox</option>
+        </select>
+      </div>
+      <div id="bboxGroup" style="display:none;">
+        <label for="bbox">Custom BBox (lat_min,lat_max,lon_min,lon_max)</label>
+        <input id="bbox" type="text" placeholder="38.8,39.4,-94.9,-94.2" />
+      </div>
+      <div class="row">
+        <div>
+          <label for="startIso">Start UTC</label>
+          <input id="startIso" type="text" placeholder="2026-09-08T12:00:00Z" required />
+        </div>
+        <div>
+          <label for="endIso">End UTC</label>
+          <input id="endIso" type="text" placeholder="2026-09-08T16:00:00Z" required />
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label for="elev">Ground Elev (m)</label>
+          <input id="elev" type="number" value="250" />
+        </div>
+        <div>
+          <label for="tempC">Temp (°C, optional)</label>
+          <input id="tempC" type="number" step="0.1" placeholder="15" />
+        </div>
+      </div>
+      <button type="submit" id="uploadBtn">Run Geolocation</button>
+    </form>
+
+    <div class="card" id="statusCard" style="display:none;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h2>Pipeline Status</h2>
+        <span class="stage-pill" id="stagePill">queued</span>
+      </div>
+      <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+      <div id="resultSummary"></div>
+      <div class="logs" id="logsBox"></div>
+    </div>
+  </aside>
+
+  <main>
+    <div id="map"></div>
+    <div class="artifacts" id="artifactsBar">
+      <div style="color:var(--muted);font-size:13px;">Run a synthetic blind test or upload footage to inspect spectrograms, fitted Doppler curves, and the confidence heatmap.</div>
+    </div>
+  </main>
+
+  <script>
+    const map = new maplibregl.Map({
+      container: 'map',
+      style: 'https://tiles.openfreemap.org/styles/dark',
+      center: [-94.57, 39.11],
+      zoom: 10
+    });
+    map.addControl(new maplibregl.NavigationControl(), 'top-right');
+
+    let markers = [];
+    let pollTimer = null;
+
+    function clearMapOverlays() {
+      markers.forEach(m => m.remove());
+      markers = [];
+      ['tracks-layer', 'heatmap-layer', 'plateau-layer'].forEach(id => {
+        if (map.getLayer(id)) map.removeLayer(id);
+      });
+      ['tracks-src', 'heatmap-src', 'plateau-src'].forEach(id => {
+        if (map.getSource(id)) map.removeSource(id);
+      });
+    }
+
+    function renderResultOnMap(jobId, res) {
+      clearMapOverlays();
+      const best = res.best;
+      if (!best) return;
+
+      if (res.tracks_geojson && res.tracks_geojson.features.length) {
+        map.addSource('tracks-src', { type: 'geojson', data: res.tracks_geojson });
+        map.addLayer({
+          id: 'tracks-layer',
+          type: 'line',
+          source: 'tracks-src',
+          paint: { 'line-color': '#fb923c', 'line-width': 2.5, 'line-opacity': 0.85 }
+        });
+      }
+
+      if (res.heatmap_points && res.heatmap_points.length) {
+        const maxS = Math.max(...res.heatmap_points.map(p => p.score), 1e-6);
+        const features = res.heatmap_points.map(p => ({
+          type: 'Feature',
+          properties: { weight: Math.max(0, p.score / maxS) },
+          geometry: { type: 'Point', coordinates: [p.lon, p.lat] }
+        }));
+        map.addSource('heatmap-src', { type: 'geojson', data: { type: 'FeatureCollection', features } });
+        map.addLayer({
+          id: 'heatmap-layer',
+          type: 'heatmap',
+          source: 'heatmap-src',
+          paint: {
+            'heatmap-weight': ['get', 'weight'],
+            'heatmap-intensity': 1.2,
+            'heatmap-radius': 18,
+            'heatmap-opacity': 0.75
+          }
+        });
+      }
+
+      const bestMarker = new maplibregl.Marker({ color: '#38bdf8' })
+        .setLngLat([best.lon, best.lat])
+        .setPopup(new maplibregl.Popup().setHTML(
+          `<strong>Estimated Location</strong><br/>${best.lat.toFixed(5)}, ${best.lon.toFixed(5)}<br/>Flights: ${best.flight1 || ''} / ${best.flight2 || ''}`
+        ))
+        .addTo(map);
+      markers.push(bestMarker);
+
+      if (res.truth_observer) {
+        const t = res.truth_observer;
+        const truthMarker = new maplibregl.Marker({ color: '#34d399' })
+          .setLngLat([t.lon, t.lat])
+          .setPopup(new maplibregl.Popup().setHTML(`<strong>True Observer</strong><br/>Error: ${res.truth_error_m} m`))
+          .addTo(map);
+        markers.push(truthMarker);
+      }
+
+      map.flyTo({ center: [best.lon, best.lat], zoom: 12, duration: 900 });
+    }
+
+    function renderArtifacts(job) {
+      const bar = document.getElementById('artifactsBar');
+      const items = [];
+      if (job.gatekeeper && job.gatekeeper.spec_png) {
+        items.push({ label: 'Whitened Spectrogram', url: `/api/jobs/${job.job_id}/artifacts/${job.gatekeeper.spec_png}` });
+      }
+      if (job.gatekeeper && job.gatekeeper.events) {
+        job.gatekeeper.events.forEach(ev => {
+          if (ev.fit_png) {
+            items.push({ label: `${ev.name} Doppler Fit (v=${(ev.v_ms || 0).toFixed(1)} m/s)`, url: `/api/jobs/${job.job_id}/artifacts/${ev.fit_png}` });
+          }
+        });
+      }
+      if (job.result && job.result.heatmap_png) {
+        items.push({ label: 'Score Heatmap', url: `/api/jobs/${job.job_id}/artifacts/${job.result.heatmap_png}` });
+      }
+      if (!items.length) return;
+      bar.innerHTML = items.map(it =>
+        `<div class="artifact-item"><span>${it.label}</span><img src="${it.url}" alt="${it.label}" /></div>`
+      ).join('');
+    }
+
+    async function pollJob(jobId) {
+      const resp = await fetch(`/api/jobs/${jobId}`);
+      const job = await resp.json();
+      document.getElementById('statusCard').style.display = 'flex';
+      document.getElementById('stagePill').textContent = job.stage;
+      document.getElementById('progressFill').style.width = `${job.progress_pct}%`;
+      document.getElementById('logsBox').textContent = (job.logs || []).join('\n');
+      renderArtifacts(job);
+
+      if (job.status === 'completed' && job.result) {
+        clearInterval(pollTimer);
+        const r = job.result;
+        const b = r.best;
+        const isWarn = r.verdict && (r.verdict.includes('STRIP') || r.verdict.includes('AMBIGUOUS') || r.verdict.includes('NO CONSISTENT'));
+        document.getElementById('resultSummary').innerHTML = `
+          <div class="verdict ${isWarn ? 'warn' : ''}">${r.verdict}</div>
+          <div class="metric"><span>Coordinates</span><strong>${b.lat.toFixed(5)}, ${b.lon.toFixed(5)}</strong></div>
+          <div class="metric"><span>Matched Flights</span><strong>${b.flight1 || '-'} / ${b.flight2 || '-'}</strong></div>
+          <div class="metric"><span>0.9 Region Radius</span><strong>${Math.round(r.region_max_radius_m || 0)} m</strong></div>
+          ${r.truth_error_m !== undefined ? `<div class="metric"><span>Blind Truth Error</span><strong>${r.truth_error_m} m</strong></div>` : ''}
+        `;
+        renderResultOnMap(jobId, r);
+        document.getElementById('demoBtn').disabled = false;
+        document.getElementById('uploadBtn').disabled = false;
+      } else if (job.status === 'failed') {
+        clearInterval(pollTimer);
+        document.getElementById('resultSummary').innerHTML = `<div class="verdict err">${job.error || 'Job failed'}</div>`;
+        document.getElementById('demoBtn').disabled = false;
+        document.getElementById('uploadBtn').disabled = false;
+      }
+    }
+
+    function startPolling(jobId) {
+      if (pollTimer) clearInterval(pollTimer);
+      pollJob(jobId);
+      pollTimer = setInterval(() => pollJob(jobId), 1500);
+    }
+
+    document.getElementById('demoBtn').addEventListener('click', async () => {
+      document.getElementById('demoBtn').disabled = true;
+      document.getElementById('resultSummary').innerHTML = '';
+      const seed = document.getElementById('seed').value || 23;
+      const resp = await fetch(`/api/jobs/demo?seed=${seed}`, { method: 'POST' });
+      const data = await resp.json();
+      startPolling(data.job_id);
+    });
+
+    document.getElementById('country').addEventListener('change', (e) => {
+      document.getElementById('bboxGroup').style.display = e.target.value === '' ? 'block' : 'none';
+    });
+
+    document.getElementById('uploadForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      document.getElementById('uploadBtn').disabled = true;
+      document.getElementById('resultSummary').innerHTML = '';
+      const fd = new FormData();
+      fd.append('file', document.getElementById('mediaFile').files[0]);
+      fd.append('adsb_src', document.getElementById('adsbSrc').value);
+      const country = document.getElementById('country').value;
+      if (country) fd.append('country', country);
+      const bbox = document.getElementById('bbox').value.trim();
+      if (bbox) fd.append('bbox', bbox);
+      fd.append('start_iso', document.getElementById('startIso').value);
+      fd.append('end_iso', document.getElementById('endIso').value);
+      fd.append('ground_elev_m', document.getElementById('elev').value);
+      const tc = document.getElementById('tempC').value;
+      if (tc !== '') fd.append('temp_c', tc);
+
+      const resp = await fetch('/api/jobs/upload', { method: 'POST', body: fd });
+      const data = await resp.json();
+      startPolling(data.job_id);
+    });
+  </script>
+</body>
+</html>
